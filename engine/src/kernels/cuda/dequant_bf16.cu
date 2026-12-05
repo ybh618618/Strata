@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -439,14 +440,28 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         return;
     }
     // sm_75 (and only cc 7.5) takes the vectorised-store form when every group's 32 outputs start on 16 bytes (an
-    // aligned `out` and a row stride of whole 16-byte units); every other SM model keeps the plain kernel
-    int dev = 0, cmaj = 0, cmin = 0;
+    // aligned `out` and a row stride of whole 16-byte units); every other SM model keeps the plain kernel.
+    // Cache the per-device capability query so prefill dense dequants avoid repeated CUDA runtime attribute calls.
+    auto sm75_vec_for_current_device = []() -> bool {
+        static std::atomic<int> per_dev[64] = {};   // 0 unknown, 1 off, 2 on
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        int cached = per_dev[dev].load(std::memory_order_relaxed);
+        if (cached == 0) {
+            int cmaj = 0, cmin = 0;
+            const bool ok = cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+            if (!ok) (void) cudaGetLastError();
+            cached = ok && strata::core::tc_sm75_enabled(cmaj, cmin) ? 2 : 1;
+            per_dev[dev].store(cached, std::memory_order_relaxed);
+        }
+        return cached == 2;
+    };
     const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0 &&
-                     cudaGetDevice(&dev) == cudaSuccess &&
-                     cudaDeviceGetAttribute(&cmaj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                     cudaDeviceGetAttribute(&cmin, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                     strata::core::tc_sm75_enabled(cmaj, cmin);
-    if (!vec) cudaGetLastError();
+                     sm75_vec_for_current_device();
 #define STRATA_DQ(TY)                                                                                     \
     if (vec) dequant_kernel<TY, T, true><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);    \
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);       \

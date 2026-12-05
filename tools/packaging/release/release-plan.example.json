@@ -6,7 +6,7 @@
  "engine_version": "0.1.73",
  "commit": "781d7d55abe30e99eb9394a8601f68536cf99f6c",
  "tree_hash": "2b73d8663417997bae5a4c21dff6d006050de407b6a6d686dc51b1d60feaf045",
- "repo": "Niko1221/Strata",
+ "repo": "ybh618618/Strata",
  "tag": "v0.2.25",
  "previous": {
   "tag": "v0.2.24",
@@ -24,7 +24,7 @@
   "strata-ling32-{engine_version}-windows-x86_64-sycl.tar.gz"
  ],
  "planned_families": ["ling32"],
- "release_key_id": "5d1bc23abbeffd0d",
+ "release_key_id": "973273ef7d89fbce",
  "without": [],
  "forbidden_name_parts": ["noavx2", "llama"],
  "body_forbidden_words": ["basalt", "llama.cpp"],

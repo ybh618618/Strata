@@ -215,7 +215,7 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
             if (!launch_ok(err, "gdn_run(chunk)")) return false;
         }
 #else
-        static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();   // default ON (gdn_tc_scan itself declines below sm_80); STRATA_Q4_PF_GDN_TC=0 is the kill switch
+        static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();   // default ON (gdn_tc_scan itself declines below sm_75); STRATA_Q4_PF_GDN_TC=0 is the kill switch
         if (!(tc_scan && gdn_tc_scan(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream)))
             strata::prefill::gdn_chunk_recurrence(st.S, sc.h, sc.gate, sc.beta, sc.oc, T64, stream);
         out_norm_kernel<<<T64 * s.hv, S, 0, stream>>>(sc.oc, z, w.norm, y, kEps);

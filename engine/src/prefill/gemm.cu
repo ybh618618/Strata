@@ -3,6 +3,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
+#include "strata/core/sm75_series.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -902,17 +903,35 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
 // Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
 // operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
+__device__ __forceinline__ float clamp_f16_finite(float f) {
+    if (f > 65504.0f && !isinf(f)) return 65504.0f;
+    if (f < -65504.0f && !isinf(f)) return -65504.0f;
+    return f;
+}
 __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, __half* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        float f = __uint_as_float((uint32_t) in[i] << 16);
-        if (f > 65504.0f && !isinf(f)) f = 65504.0f;
-        else if (f < -65504.0f && !isinf(f)) f = -65504.0f;
+        const float f = clamp_f16_finite(__uint_as_float((uint32_t) in[i] << 16));
         out[i] = __float2half_rn(f);
+    }
+}
+__global__ void bf16_to_f16_vec2_kernel(const uint32_t* __restrict__ in, __half2* __restrict__ out, int64_t n2) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n2) {
+        const uint32_t p = in[i];
+        const float f0 = clamp_f16_finite(__uint_as_float((p & 0xffffu) << 16));
+        const float f1 = clamp_f16_finite(__uint_as_float(p & 0xffff0000u));
+        out[i] = __floats2half2_rn(f0, f1);
     }
 }
 void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
+    if ((n & 1) == 0 && (reinterpret_cast<uintptr_t>(in) & 3) == 0 && (reinterpret_cast<uintptr_t>(out) & 3) == 0) {
+        const int64_t n2 = n >> 1;
+        bf16_to_f16_vec2_kernel<<<(unsigned) ((n2 + 255) / 256), 256, 0, st>>>(
+            reinterpret_cast<const uint32_t*>(in), reinterpret_cast<__half2*>(out), n2);
+        return;
+    }
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
 }
 #if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
@@ -955,7 +974,12 @@ int bf16_path() {
     if (cc <= 0 || cc >= 80) return 0;
     if (cc < 70) return 2;
     if (forced >= 0) return forced != 0 ? 1 : 0;
-    return cc < 75 ? 1 : 0;
+    if (cc < 75) return 1;
+#if defined(STRATA_CUDA_SM75_ONLY)
+    return cc == 75 ? 1 : 0;
+#else
+    return cc == 75 && strata::sm75_series() ? 1 : 0;
+#endif
 }
 bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-byte elements
     if (have >= want) return true;

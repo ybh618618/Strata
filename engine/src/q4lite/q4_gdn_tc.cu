@@ -58,22 +58,26 @@ __device__ __forceinline__ void gdn_cp_wait_all() {
 
 #include "q4_gdn_tc.cuh"
 
-template <int NTL>
+template <int NTL, bool SINGLE>
 void tc_set_attr(size_t smem) {
-    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, NTL>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
+    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, NTL, SINGLE>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
 }
 
 }  // namespace
 
 bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, cudaStream_t s) {
     if (T < 128) return false;
-    int dev = 0, major = 0, sms = 0, smem = 0;
+    int dev = 0, major = 0, minor = 0, sms = 0, smem = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
         cudaGetLastError();
         return false;
     }
-    if (major < 8 || dev < 0 || dev >= 64 || static_cast<size_t>(smem) < kTcScanSmemSplit) return false;   // the split plan (single-buffered v / T / P) runs on every sm_80+ card
+    if (!(major > 7 || (major == 7 && minor >= 5)) || dev < 0 || dev >= 64) return false;
+    const bool single = (major < 8) || (static_cast<size_t>(smem) < kTcScanSmemSplit);   // sm_75 Turing (64 KiB SMEM, no cp.async) uses the single-buffered plan (62,480 B)
+    const size_t need_smem = single ? kTcScanSmemSingle : kTcScanSmemSplit;
+    if (static_cast<size_t>(smem) < need_smem) return false;
     static const int forced = [] { const char* v = std::getenv("STRATA_Q4_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
     // value tiles a head: as many as keep the blocks in one wave on this card (a block of a tile has GTC_CW / NTL warps)
     int ntl = forced == 1 || forced == 2 || forced == 4 ? forced : (sms >= 2 * HV ? 2 : 1);   // measured on a 4090 (128 SMs, 16K prompt): 1 tile 5129 tok/s, 2 tiles 5245, 4 tiles 5159
@@ -81,18 +85,30 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
     if (sc.ti == nullptr) return false;
     static bool attrs[64] = {};
     if (!attrs[dev]) {
-        tc_set_attr<1>(kTcScanSmemSplit);
-        tc_set_attr<2>(kTcScanSmemSplit);
-        tc_set_attr<4>(kTcScanSmemSplit);
+        if (single) {
+            tc_set_attr<1, true>(kTcScanSmemSingle);
+            tc_set_attr<2, true>(kTcScanSmemSingle);
+            tc_set_attr<4, true>(kTcScanSmemSingle);
+        } else {
+            tc_set_attr<1, false>(kTcScanSmemSplit);
+            tc_set_attr<2, false>(kTcScanSmemSplit);
+            tc_set_attr<4, false>(kTcScanSmemSplit);
+        }
         cudaGetLastError();
         attrs[dev] = true;
     }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = static_cast<int>((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         gdn_tc_prep_kernel<<<dim3(static_cast<unsigned>(nch), HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        if (ntl == 4) gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
-        else if (ntl == 2) gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
-        else gdn_tc_scan_kernel<false, true, 3, 1><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+        if (single) {
+            if (ntl == 4) gdn_tc_scan_kernel<false, true, 3, 4, true><<<HV * 4, GTC_CW * 8, kTcScanSmemSingle, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+            else if (ntl == 2) gdn_tc_scan_kernel<false, true, 3, 2, true><<<HV * 2, GTC_CW * 16, kTcScanSmemSingle, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+            else gdn_tc_scan_kernel<false, true, 3, 1, true><<<HV, GTC_CW * 32, kTcScanSmemSingle, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+        } else {
+            if (ntl == 4) gdn_tc_scan_kernel<false, true, 3, 4, false><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+            else if (ntl == 2) gdn_tc_scan_kernel<false, true, 3, 2, false><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+            else gdn_tc_scan_kernel<false, true, 3, 1, false><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+        }
     }
     return true;
 }

@@ -1,0 +1,259 @@
+name: Release Windows RTX 2080 Ti (sm_75)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty for v<version>-2080ti.<run_number>)"
+        required: false
+        default: ""
+      sequence:
+        description: "Feed sequence number (positive integer; leave empty to use github.run_number)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-win-2080ti-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build, Sign & Publish Windows sm_75 Release
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      ARCHS: "75"
+      CUDA_VARIANT: "cuda13"
+      BUILD_JOBS: "4"
+      STRATA_KEEP_SYMBOLS: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja and CMake are available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+            "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          cl 2>&1 | Select-Object -First 2
+          cmake --version | Select-Object -First 1
+          ninja --version
+          python --version
+
+      - name: Install CUDA 13.0.2 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.35
+        id: cuda-toolkit
+        with:
+          cuda: "13.0.2"
+          method: "network"
+
+      - name: Configure CUDA environment and release metadata
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SEQ: ${{ inputs.sequence }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaRoot = $env:CUDA_PATH
+          if (-not $cudaRoot -or -not (Test-Path (Join-Path $cudaRoot 'bin\nvcc.exe'))) {
+            $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
+          }
+          if (-not (Test-Path (Join-Path $cudaRoot 'bin\nvcc.exe'))) {
+            throw "nvcc.exe not found under $cudaRoot"
+          }
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V13_0=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $cudaRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $cudaRoot 'bin\nvcc.exe') --version
+
+          $cmakeText = Get-Content -Raw -Path "engine/CMakeLists.txt"
+          if ($cmakeText -notmatch 'project\([^)]*VERSION\s+([0-9]+(?:\.[0-9]+)+)') {
+            throw "Could not parse project VERSION from engine/CMakeLists.txt"
+          }
+          $version = $Matches[1]
+          $tag = if ("${{ github.ref_type }}" -eq "tag") {
+            "${{ github.ref_name }}"
+          } elseif ($env:INPUT_TAG) {
+            $env:INPUT_TAG.Trim()
+          } else {
+            "v$version-2080ti.${{ github.run_number }}"
+          }
+          $seq = if ($env:INPUT_SEQ) {
+            $env:INPUT_SEQ.Trim()
+          } else {
+            "${{ github.run_number }}"
+          }
+          if ($seq -notmatch '^[1-9][0-9]*$') {
+            throw "Feed sequence must be a positive integer, got: $seq"
+          }
+          "STRATA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FEED_SEQUENCE=$seq" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Version=$version  Tag=$tag  Sequence=$seq"
+
+      - name: Build main Windows CUDA engine (sm_75)
+        shell: pwsh
+        env:
+          BUILD: ${{ runner.temp }}\build-main-cuda13
+          BUILD_VISION_DIR: ${{ runner.temp }}\build-vision-main-cuda13
+          OUT: ${{ github.workspace }}\out-engine-main
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python tools/packaging/build_cuda_windows.py $env:CUDA_VARIANT
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:BUILD, $env:BUILD_VISION_DIR
+
+      - name: Build q4_lite shape Windows CUDA engine (sm_75)
+        shell: pwsh
+        env:
+          SHAPE: "q4_lite"
+          BUILD: ${{ runner.temp }}\build-q4lite-engine-cuda13
+          Q4LITE_BUILD: ${{ runner.temp }}\build-q4lite-host-cuda13
+          BUILD_VISION_DIR: ${{ runner.temp }}\build-vision-q4lite-cuda13
+          OUT: ${{ github.workspace }}\out-engine-q4lite
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python tools/packaging/build_cuda_windows.py $env:CUDA_VARIANT
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:BUILD, $env:Q4LITE_BUILD, $env:BUILD_VISION_DIR
+
+      - name: Package and smoke-test Windows Terminal
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $termOut = Join-Path $env:GITHUB_WORKSPACE "release\terminal"
+          python tools/packaging/package_terminal.py --target windows-x86_64 --out $termOut
+          $termZip = Join-Path $termOut "strata-terminal-$env:STRATA_VERSION-windows-x86_64.zip"
+          if (-not (Test-Path $termZip)) {
+            throw "Expected terminal archive not found: $termZip"
+          }
+          python tools/packaging/smoke_terminal.py $termZip
+
+      - name: Sign packages, build feed, and verify end-to-end
+        shell: pwsh
+        env:
+          STRATA_FEED_KEY_JSON: ${{ secrets.STRATA_FEED_KEY_JSON }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:STRATA_FEED_KEY_JSON -or -not $env:STRATA_FEED_KEY_JSON.Trim()) {
+            throw "Missing required repository secret STRATA_FEED_KEY_JSON"
+          }
+          $keyPath = Join-Path $env:RUNNER_TEMP "fork-feed-key.json"
+          [IO.File]::WriteAllText($keyPath, $env:STRATA_FEED_KEY_JSON, (New-Object Text.UTF8Encoding $false))
+
+          $relRoot = Join-Path $env:GITHUB_WORKSPACE "release"
+          $engOut = Join-Path $relRoot "engine"
+          $shapeOut = Join-Path $relRoot "shapes"
+          $ctrlOut = Join-Path $relRoot "control"
+          $pubOut = Join-Path $relRoot "publish"
+          New-Item -ItemType Directory -Force -Path $engOut, $shapeOut, $ctrlOut, $pubOut | Out-Null
+
+          # 1. Sign and pack main sm_75 engine
+          $mainPkg = Join-Path $env:GITHUB_WORKSPACE "out-engine-main\$env:STRATA_VERSION-windows-x86_64-cuda-$env:CUDA_VARIANT"
+          python tools/packaging/feed_tool.py sign-package $mainPkg --key $keyPath
+          python tools/packaging/feed_tool.py pack-engine $mainPkg --out $engOut --format zip --url-prefix=
+
+          # 2. Sign and pack q4_lite shape sm_75 engine
+          $shapePkg = Join-Path $env:GITHUB_WORKSPACE "out-engine-q4lite\$env:STRATA_VERSION-windows-x86_64-cuda-$env:CUDA_VARIANT"
+          python tools/packaging/feed_tool.py sign-package $shapePkg --key $keyPath
+          python tools/packaging/feed_tool.py pack-engine $shapePkg --out $shapeOut --format zip --url-prefix=
+
+          # 3. Unpack Windows Terminal and pack as Control archive for install-manifest.txt & strata update
+          $termZip = Join-Path $relRoot "terminal\strata-terminal-$env:STRATA_VERSION-windows-x86_64.zip"
+          $termUnpack = Join-Path $env:RUNNER_TEMP "terminal-unpack"
+          if (Test-Path $termUnpack) { Remove-Item -Recurse -Force $termUnpack }
+          Expand-Archive -LiteralPath $termZip -DestinationPath $termUnpack -Force
+          $termFolder = (Get-ChildItem -Path $termUnpack -Directory | Select-Object -First 1).FullName
+          python tools/packaging/feed_tool.py pack-control $termFolder --version $env:STRATA_VERSION --platform windows-x86_64 --format zip --out $ctrlOut --url-prefix=
+
+          # 4. Build signed feed + install-manifest.txt
+          python tools/packaging/feed_tool.py build-feed `
+            --out $pubOut `
+            --sequence $env:FEED_SEQUENCE `
+            --key $keyPath `
+            --engine $engOut `
+            --shapes $shapeOut `
+            --control $ctrlOut `
+            --no-dsv41-carry `
+            --expires-days 365
+
+          # 5. Stage flat release assets beside strata-feed.json
+          Copy-Item -Path (Join-Path $engOut "*.zip") -Destination $pubOut -Force
+          Copy-Item -Path (Join-Path $shapeOut "*.zip") -Destination $pubOut -Force
+          Copy-Item -Path (Join-Path $ctrlOut "*.zip") -Destination $pubOut -Force
+          Copy-Item -Path $termZip -Destination $pubOut -Force
+          Copy-Item -Path "tools/packaging/install.ps1" -Destination (Join-Path $pubOut "install.ps1") -Force
+
+          # 6. Verify feed against the public key embedded in terminal/strata_control/update_keys.json
+          python tools/packaging/feed_tool.py verify-feed $pubOut --pub terminal/strata_control/update_keys.json
+
+          # 7. End-to-end check with the unpacked Terminal (exact check install.ps1 runs)
+          & (Join-Path $termFolder "bin\strata.cmd") update --check --no-engine --feed $pubOut
+          if ($LASTEXITCODE -ne 0) {
+            throw "Terminal strata update --check failed against staged release feed (exit $LASTEXITCODE)"
+          }
+
+          Write-Host "Staged release assets in $pubOut:"
+          Get-ChildItem -Path $pubOut | Format-Table Name, Length -AutoSize
+
+      - name: Clean up signing key file
+        if: always()
+        shell: pwsh
+        run: |
+          $keyPath = Join-Path $env:RUNNER_TEMP "fork-feed-key.json"
+          if (Test-Path $keyPath) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
+          }
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "Strata ${{ env.STRATA_VERSION }} (Windows RTX 2080 Ti / sm_75)"
+          make_latest: true
+          prerelease: false
+          draft: false
+          fail_on_unmatched_files: true
+          body: |
+            Windows RTX 2080 Ti (`sm_75` / CUDA 13.0) release for `ybh618618/Strata`.
+
+            ### Quick Install (Windows PowerShell)
+            ```powershell
+            irm -TimeoutSec 120 https://github.com/ybh618618/Strata/releases/latest/download/install.ps1 | iex
+            ```
+
+            ### Included Assets
+            - Signed update feed (`strata-feed.json`, `strata-feed.json.sig`) and `install-manifest.txt`
+            - Windows Terminal / Control archive (`strata-control-${{ env.STRATA_VERSION }}-windows-x86_64.zip`)
+            - Main Windows CUDA 13.0 `sm_75` engine (`strata-engine-${{ env.STRATA_VERSION }}-windows-x86_64-cuda-cuda13.zip`)
+            - Qwen4-35B-A3B `q4_lite` shape CUDA 13.0 `sm_75` engine (`strata-q4-lite-${{ env.STRATA_VERSION }}-windows-x86_64-cuda-cuda13.zip`)
+          files: |
+            release/publish/install.ps1
+            release/publish/install-manifest.txt
+            release/publish/strata-feed.json
+            release/publish/strata-feed.json.sig
+            release/publish/strata-control-*.zip
+            release/publish/strata-engine-*.zip
+            release/publish/strata-q4-lite-*.zip
+            release/publish/strata-terminal-*.zip

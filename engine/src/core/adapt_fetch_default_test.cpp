@@ -46,7 +46,7 @@ static bool in(const std::vector<std::string>& v, const char* k) {
 int main() {
     using namespace strata::core;
     const uint64_t GiB = 1ull << 30;
-    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
+    unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM75_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM60_PERF");
     unset("STRATA_DEFAULTS"); unset("STRATA_EMULATE_CC"); unset("STRATA_ADAPT_FETCH");
 
     // the card rule: compute capability 12.x, 0 < memory <= 16 GiB
@@ -69,6 +69,9 @@ int main() {
     CHECK(adapt_fetch_default_card(8, 9, 8 * GiB));                      // RTX 4060 8 GB (Track 6A)
     CHECK(adapt_fetch_default_card(8, 9, 12 * GiB));                     // RTX 4070 / 4070 Ti 12 GB (Track 6A)
     CHECK(!adapt_fetch_default_card(8, 9, 16 * GiB));                    // RTX 4080 16 GB (> 13 GiB)
+    CHECK(adapt_fetch_default_card(7, 5, 11 * GiB));                     // RTX 2080 Ti 11 GB (Turing <= 13 GiB)
+    CHECK(adapt_fetch_default_card(7, 5, 8 * GiB));                      // RTX 2070 / 2080 8 GB (Turing <= 13 GiB)
+    CHECK(!adapt_fetch_default_card(7, 5, 16 * GiB));                    // Quadro RTX 5000 16 GB (> 13 GiB)
     CHECK(!adapt_fetch_default_card(9, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(10, 0, 16 * GiB));
     CHECK(!adapt_fetch_default_card(6, 0, 16 * GiB));                    // P100 16 GB
@@ -107,6 +110,8 @@ int main() {
     CHECK(has(nv_default_env(8, 9, false, 12 * GiB), "STRATA_ADAPT_FETCH", "2"));
     CHECK(lacks(nv_default_env(8, 6, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(8, 9, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
+    CHECK(has(nv_default_env(7, 5, false, 11 * GiB), "STRATA_ADAPT_FETCH", "2"));
+    CHECK(lacks(nv_default_env(7, 5, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(7, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(lacks(nv_default_env(6, 0, false, 16 * GiB), "STRATA_ADAPT_FETCH"));
     CHECK(nv_default_env(10, 0, false, 16 * GiB).empty());

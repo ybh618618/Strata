@@ -45,6 +45,8 @@ VARIANTS = {
 }
 VCVARS = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Microsoft Visual Studio\2022\BuildTools",
           Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Microsoft Visual Studio\2022\Community",
+          Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Microsoft Visual Studio\2022\Professional",
+          Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / r"Microsoft Visual Studio\2022\Enterprise",
           Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / r"Microsoft Visual Studio\2022\BuildTools"]
 
 
@@ -201,8 +203,9 @@ def main(argv: list[str]) -> int:
         # the shape's package carries TWO programs: `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata files,
         # engine/src/q4lite, its own CMake project: the main engine CMake does not build it)
         qb = Path(os.environ.get("Q4LITE_BUILD") or src / ("build-q4lite-win-" + variant))
+        q4lite_archs = ";".join(str(a) for a in archs) if os.environ.get("ARCHS") else Q4LITE_ARCHS[variant]
         run([cmake, "-G", "Ninja", "-S", str(ENGINE_SRC / "src" / "q4lite"), "-B", str(qb), "-DCMAKE_BUILD_TYPE=Release",
-             "-DQ4LITE_CUDA_ARCH=" + Q4LITE_ARCHS[variant], "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()], env)
+             "-DQ4LITE_CUDA_ARCH=" + q4lite_archs, "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()], env)
         run([cmake, "--build", str(qb), "-j", jobs, "--target", "strata-q4-lite"], env)
         q4lite_exe = qb / "strata-q4-lite.exe"
         if not q4lite_exe.is_file():

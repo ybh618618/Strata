@@ -521,12 +521,13 @@ __device__ __forceinline__ const uint8_t* tc_stage_row(const uint8_t* stage, con
 #endif   // !STRATA_USE_HIP
 constexpr int tc_nterms(int mode) { return (mode & 4) ? 1 : (mode & 1) ? 3 : 2; }
 template <int C>
-constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx) {
+constexpr size_t tc_smem_bytes(int mode, int tn, size_t vx, int nst = 2) {
 #if defined(STRATA_USE_HIP)
+    (void) nst;
     // HIP: no staging buffers (plain loads from global memory); the epilogue tile Cb aliases the start of the area and is at most TN * kTcCl * 4 = 17.4 KiB
     return kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #else
-    return 2 * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
+    return static_cast<size_t>(nst) * TcStage<C>::kBytes + kTcM * kTcLd * 2 + static_cast<size_t>(tc_nterms(mode)) * tn * kTcLd * 2 + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4 + vx;
 #endif
 }
 
@@ -561,7 +562,8 @@ __global__ void __launch_bounds__(256) k_split_act(const float* __restrict__ x, 
 // element i of a lane is (row wmma_row_of(i, lane), token lane & 15), so the per-row group scale is read per element.
 template <int C, bool DN, int MODE, int TN>
 __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const __half* __restrict__ xh,
-                                        const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
+                                        const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p, int nst = 2) {
+    (void) nst;
     constexpr int NQ = TN / 16, SBB = sb_bytes(C);
     auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
     __half* Ws = reinterpret_cast<__half*>(smem);
@@ -690,11 +692,11 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
 #else
 template <int C, bool DN, int MODE, int TN>
 __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int rows, int K, int sb0, int sb1, const int* pairs, int tok0, int nt, int top_k, const __half* __restrict__ xh,
-                                        const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p) {
+                                        const __half* __restrict__ xl, const __half* __restrict__ xm, const float* __restrict__ xs, float* __restrict__ out, int out_stride, const uint32_t* __restrict__ e8p, int nst = 2) {
     constexpr int SB = TcStage<C>::kBytes, NQ = TN / 16;
     auto pair_of = [&](int tk) { return pairs ? pairs[tk] : tok0 + tk; };
-    uint8_t* stg[2] = {smem, smem + SB};
-    __half* Ws = reinterpret_cast<__half*>(smem + 2 * SB);
+    uint8_t* stg[2] = {smem, smem + (nst >= 2 ? SB : 0)};
+    __half* Ws = reinterpret_cast<__half*>(smem + static_cast<size_t>(nst) * SB);
     __half* Xh = Ws + kTcM * kTcLd;
     __half* Xl = Xh + TN * kTcLd;
     __half* Xm = Xl + ((MODE & 4) ? 0 : TN * kTcLd);
@@ -749,20 +751,28 @@ __device__ __forceinline__ void tc_body(uint8_t* smem, const uint8_t* wbase, int
         }
         if (tid < TN) Sx[tid] = rs;
     };
-    tc_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb0, tid);
-    dk::cp_async_commit();
+    if (nst >= 2) {
+        tc_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb0, tid);
+        dk::cp_async_commit();
+    }
     fetch_x(sb0 * 4);
     store_x();
     for (int sb = sb0; sb < sb1; ++sb) {
-        if (sb + 1 < sb1) {
-            tc_stage_issue<C>(stg[(sb - sb0 + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
+        if (nst >= 2) {
+            if (sb + 1 < sb1) {
+                tc_stage_issue<C>(stg[(sb - sb0 + 1) & 1], wbase, row0, rows, nsb, sb + 1, tid);
+                dk::cp_async_commit();
+                dk::cp_async_wait<1>();
+            } else {
+                dk::cp_async_wait<0>();
+            }
+        } else {   // single-buffered staging (sm_75 / sm_70 have no cp.async: avoids wasting a second staging buffer of SMEM)
+            tc_stage_issue<C>(stg[0], wbase, row0, rows, nsb, sb, tid);
             dk::cp_async_commit();
-            dk::cp_async_wait<1>();
-        } else {
             dk::cp_async_wait<0>();
         }
         __syncthreads();   // the staged superblock (and the first activation tile) is visible
-        const uint8_t* cur = stg[(sb - sb0) & 1];
+        const uint8_t* cur = stg[nst >= 2 ? ((sb - sb0) & 1) : 0];
         const uint8_t* blk = tc_stage_row<C>(cur, wbase, grow, wr, nsb, sb);
         const uint8_t* blkA = tc_stage_row<C>(cur, wbase, row0 + rA < rows ? row0 + rA : row0, rA, nsb, sb);
         const uint8_t* blkB = tc_stage_row<C>(cur, wbase, row0 + rB < rows ? row0 + rB : row0, rB, nsb, sb);
@@ -847,7 +857,7 @@ template <int C, bool DN, int MODE, int TN>
 __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs, const int* __restrict__ perm,
                                             const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
                                             const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
-                                            const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+                                            const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p, int nst = 2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     return;   // no tensor cores below Volta: the host never launches this there
 #else
@@ -860,7 +870,7 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
     if (!slab) return;
     const int first = exp_start[e] + j * TN, nt = min(TN, exp_cnt[e] - j * TN);
-    tc_body<C, DN, MODE, TN>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p);
+    tc_body<C, DN, MODE, TN>(smem, slab + (DN ? d.dn_off : 2 * I), rows, K, 0, K >> 8, perm + first, 0, nt, top_k, xh, xl, xm, xs, out, rows, e8p, nst);
 #endif
 }
 
@@ -868,14 +878,14 @@ __global__ void __launch_bounds__(128) k_tc(const uint8_t* __restrict__ sec4, co
 // partial sums go to out + z * zstride (the caller sums the slices)
 template <int C, int MODE, int TN>
 __global__ void __launch_bounds__(128) k_tc_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const __half* __restrict__ xh, const __half* __restrict__ xl, const __half* __restrict__ xm,
-                                                  const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {
+                                                  const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p, int nst = 2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     return;
 #else
     extern __shared__ __align__(128) uint8_t smem[];
     const int nsb = K >> 8, per = nsb / gridDim.z;
     const int tok0 = blockIdx.y * TN;
-    tc_body<C, true, MODE, TN>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p);
+    tc_body<C, true, MODE, TN>(smem, W, rows, K, blockIdx.z * per, (blockIdx.z + 1) * per, nullptr, tok0, min(TN, N - tok0), 1, xh, xl, xm, xs, out + blockIdx.z * zstride, out_stride, e8p, nst);
 #endif
 }
 #include "q4_moe_i8_dev.inc"   // the int8 tensor-core tile (STRATA_Q4_PF_I8)
@@ -1097,12 +1107,23 @@ struct TcArgs {
     cudaStream_t s;
 };
 
+inline int tc_nst_for_dev() {
+#if defined(STRATA_USE_HIP)
+    return 1;
+#else
+    int dev = 0, maj = 8;
+    if (cudaGetDevice(&dev) == cudaSuccess) cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+    return maj < 8 ? 1 : 2;
+#endif
+}
+
 template <bool DN, int MODE, int TN, int C>
 void tc_run(const TcArgs& a) {
+    const int nst = tc_nst_for_dev();
 #if defined(STRATA_USE_HIP)
-    const size_t smem = tc_smem_bytes<C>(MODE, TN, 0);
+    const size_t smem = tc_smem_bytes<C>(MODE, TN, 0, nst);
 #else
-    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
+    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem(), nst);
 #endif
     auto kern = k_tc<C, DN, MODE, TN>;
 #if !defined(STRATA_USE_HIP)
@@ -1111,7 +1132,7 @@ void tc_run(const TcArgs& a) {
     const GroupWork& w = *a.w;
     const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
     const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
-    kern<<<grid, 128, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I, w.xh, w.xl, w.xm, w.xs, a.out, e8p_dev());
+    kern<<<grid, 128, smem, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I, w.xh, w.xl, w.xm, w.xs, a.out, e8p_dev(), nst);
     {
         static bool said = false;
         const cudaError_t le = cudaGetLastError();
@@ -1242,11 +1263,12 @@ std::map<cudaStream_t, DenseWs>& dense_map() {
 
 template <int C, int MODE, int TN>
 void dense_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
-    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem());
+    const int nst = tc_nst_for_dev();
+    const size_t smem = tc_smem_bytes<C>(MODE, TN, dk::volta_extra_smem(), nst);
     auto kern = k_tc_dense<C, MODE, TN>;
     cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
     const dim3 grid((rows + kTcM - 1) / kTcM, (N + TN - 1) / TN, nz);
-    kern<<<grid, 128, smem, s>>>(W, rows, K, N, g.xh, g.xl, g.xm, g.xs, out, out_stride, zstride, e8p_dev());
+    kern<<<grid, 128, smem, s>>>(W, rows, K, N, g.xh, g.xl, g.xm, g.xs, out, out_stride, zstride, e8p_dev(), nst);
 }
 template <int C, int MODE>
 void dense_tn(int tn, const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
@@ -1338,23 +1360,28 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         std::lock_guard<std::mutex> lk(g_dw_mu);
         ws = &dense_map()[s];
     }
-    const int i8 = (g_pf_i8_dense > 0 && tc8_available(dev)) ? tc8_ns(g_pf_i8_dense) : 0;   // STRATA_Q4_PF_I8: int8 tensor cores (sm_80+)
+    const int i8 = (g_pf_i8_dense > 0 && tc8_available(dev)) ? tc8_ns(g_pf_i8_dense) : 0;   // STRATA_Q4_PF_I8: int8 tensor cores (sm_75+)
     if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    int sms = 0;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int tn_thresh = (sms > 0 && sms <= 80) ? std::max(64, (sms * 3) / 2) : 160;
+    const int nz_thresh = (sms > 0 && sms <= 80) ? std::max(128, sms * 2) : 256;
+    const int i8_thresh = (sms > 0 && sms <= 80) ? std::max(64, (sms * 3) / 2) : 192;
     const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
     int tn = 16;
     for (int cand : {64, 32}) {
-        if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
+        if (rb * ((N + cand - 1) / cand) >= tn_thresh) { tn = cand; break; }
     }
     static const int force_tn = std::getenv("STRATA_Q4_DENSE_TN") ? std::atoi(std::getenv("STRATA_Q4_DENSE_TN")) : 0;
     if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
     int tt = (N + tn - 1) / tn;
     int nz = 1;
-    while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
+    while (rb * tt * nz < nz_thresh && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
     if (i8 && tn < 64 && !(force_tn == 16 || force_tn == 32)) {
         // int8 path, few rows and long K (the hyper-connection down projection: 256 rows, K = 8192): the 64-token tile with the K axis split beats 16-token tiles that each walk all of K
         const int tt64 = (N + 63) / 64;
         for (int z = 1; z <= 8; z *= 2) {
-            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
+            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= i8_thresh) {
                 tn = 64;
                 tt = tt64;
                 nz = z;

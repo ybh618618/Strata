@@ -3,8 +3,8 @@
   "keys": [
     {
       "alg": "ed25519",
-      "key_id": "5d1bc23abbeffd0d",
-      "public": "KjnXZB0T1r3dmBNot8h+c4rTicRtllg1LH9fUlTw4ZY="
+      "key_id": "973273ef7d89fbce",
+      "public": "1WiJwDRJOfqBvp0yxX4byEJRnJUdnJoM2D0r88xjJ5Y="
     }
   ],
   "app_minisign_public": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI2QjA5OTk5MDU1MjFGNUUKUldSZUgxSUZtWm13dHNGRU40N2xOUjdZZGpvcGl0NTB2WGxnS3VTc2RlakpSbnBxUkxndHNFY0oK"

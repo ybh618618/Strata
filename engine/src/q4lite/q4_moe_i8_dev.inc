@@ -5,9 +5,9 @@
 //              carries the 1/2 (kHalfScale), exactly like decode8_int did for fp16.  So the weights are exact in int8 and the codec is not approximated at all.
 //   activations the float activation of a 64-group is cut into NS int8 slices (k_split_act_i8): u = x * 127 / amax, q1 = rint(u), q2 = rint((u - q1) * 254);  x ~ amax * (q1 * 254 + q2) / (127 * 254)
 //              (NS = 2, about 15 bits of the group maximum; NS = 1 keeps q1 only: 7 bits).
-//   mma.sync.m16n8k32 s8 x s8 -> s32 (sm_80+): the int32 group sum of slice 1 is multiplied by 254 in the accumulator and slice 2 is added, so one I2F + the two scale multiplies per output and group.
+//   mma.sync.m16n8k32 s8 x s8 -> s32 (sm_80+; four m8n8k16 steps on sm_75 Turing): the int32 group sum of slice 1 is multiplied by 254 in the accumulator and slice 2 is added, so one I2F + the two scale multiplies per output and group.
 //   |dot| <= 64 * 127 * 128 * 254 < 2^31 for every code, so the int32 combination cannot overflow.
-// CUDA below sm_80: not launched.  HIP (gfx11 / gfx12 wave32): the same tile on v_wmma_i32_16x16x16_iu8 (tc8_body, HIP branch below): one 16 x 16 x 16 step a k16 slice of the group, int32 accumulators
+// CUDA below sm_75: not launched.  HIP (gfx11 / gfx12 wave32): the same tile on v_wmma_i32_16x16x16_iu8 (tc8_body, HIP branch below): one 16 x 16 x 16 step a k16 slice of the group, int32 accumulators
 // (accumulator element i of a lane = row dk::wmma_row_of(i, lane), token lane & 15), the activation slices as int8 tiles in LDS, the weights decoded straight from global memory like the fp16 HIP tile.
 constexpr int kI8Ld = 80;   // bytes per row of the int8 weight / activation tiles (64 values + 16 pad: ldmatrix rows 80 B apart are bank-conflict free)
 
@@ -17,6 +17,16 @@ __device__ __forceinline__ void mma16832_s8(int (&c)[4], const uint32_t (&a)[4],
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    // Turing (sm_75) has m8n8k16 int8 tensor cores with the identical per-lane fragment layout: 4 m8n8k16 steps form one m16n8k32 step.
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1]) : "r"(a[2]), "r"(b1));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(c[2]), "+r"(c[3]) : "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+                 : "+r"(c[2]), "+r"(c[3]) : "r"(a[3]), "r"(b1));
 #endif
 }
 #endif
@@ -455,8 +465,8 @@ __global__ void __launch_bounds__(128) k_tc8(const uint8_t* __restrict__ sec4, c
                                              const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt,
                                              const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
                                              const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    return;   // the host launches this on sm_80+ only
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    return;   // the host launches this on sm_75+ only
 #else
     extern __shared__ __align__(128) uint8_t smem[];
     const int tile = blockIdx.y;
@@ -474,7 +484,7 @@ __global__ void __launch_bounds__(128) k_tc8(const uint8_t* __restrict__ sec4, c
 template <int C, int NS, int TN>
 __global__ void __launch_bounds__(128) k_tc8_dense(const uint8_t* __restrict__ W, int rows, int K, int N, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs,
                                                    float* __restrict__ out, int out_stride, size_t zstride, const uint32_t* __restrict__ e8p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
     return;
 #else
     extern __shared__ __align__(128) uint8_t smem[];

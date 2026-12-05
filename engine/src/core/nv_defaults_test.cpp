@@ -38,6 +38,7 @@ int main() {
     using namespace strata::core;
     unset("STRATA_SM121_PERF");
     unset("STRATA_SM86_PERF");
+    unset("STRATA_SM75_PERF");
     unset("STRATA_SM70_PERF");
     unset("STRATA_SM60_PERF");
     unset("STRATA_EMULATE_CC");
@@ -164,7 +165,7 @@ int main() {
     // the settled configuration (table + lookup default + gdn_split_window_fix) must not pair the split with a wider window.
     {
         CHECK(find(nv_default_env(7, 0, false), "STRATA_GDN_SPLIT") != nullptr);       // the case this is about: sm_70 sets it
-        unset("STRATA_SM70_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM60_PERF");
+        unset("STRATA_SM75_PERF"); unset("STRATA_SM70_PERF"); unset("STRATA_SM86_PERF"); unset("STRATA_SM89_PERF"); unset("STRATA_SM120_PERF"); unset("STRATA_SM121_PERF"); unset("STRATA_SM60_PERF");
         const int ccs[][2] = {{6, 0}, {6, 1}, {7, 0}, {7, 5}, {8, 0}, {8, 6}, {8, 9}, {9, 0}, {10, 0}, {12, 0}, {12, 1}};
         const uint64_t vrams[] = {0, 8ull << 30, 12ull << 30, 16ull << 30, 24ull << 30, 32ull << 30};
         int cases = 0, splits = 0;
@@ -210,9 +211,38 @@ int main() {
     CHECK(strata::cc_of(7, 0, true) == 70);
     CHECK(strata::cc_of(8, 6, true) == 86);
     CHECK(strata::cc_of(12, 0, true) == 120);
-    // sm_100 and the older cards get nothing from this file; the sm_86 / sm_60 tables are unchanged by the flag
+    // sm_75 (Turing, e.g. RTX 2080 Ti 11 GiB): 15 base switches (bit-exact overlap/PLE/launch fusions + STRATA_BF16_TC=1)
+    // plus STRATA_ADAPT_FETCH=2 for <= 13 GiB VRAM or STRATA_VERIFY_DEVICE_HITS=1 for > 16 GiB; STRATA_SM75_PERF=0 and STRATA_DEFAULTS=026 leave it out
+    {
+        unset("STRATA_SM75_PERF");
+        const auto t = nv_default_env(7, 5, false);
+        CHECK(t.size() == 15);
+        CHECK(find(t, "STRATA_ADAPT_LAG") && *find(t, "STRATA_ADAPT_LAG") == "2");
+        CHECK(find(t, "STRATA_SIDE_MIXER") && *find(t, "STRATA_SIDE_MIXER") == "2");
+        CHECK(find(t, "STRATA_DEQUANT_SIDE") && *find(t, "STRATA_DEQUANT_SIDE") == "1");
+        CHECK(find(t, "STRATA_LFUSE") && *find(t, "STRATA_LFUSE") == "1");
+        CHECK(find(t, "STRATA_PLE_COMPACT") && *find(t, "STRATA_PLE_COMPACT") == "1");
+        CHECK(find(t, "STRATA_PLE_COPY_STREAM") && *find(t, "STRATA_PLE_COPY_STREAM") == "1");
+        CHECK(find(t, "STRATA_BF16_TC") && *find(t, "STRATA_BF16_TC") == "1");
+        CHECK(!find(t, "STRATA_QFUSE"));
+        CHECK(!find(t, "STRATA_ADAPT_FETCH") && !find(t, "STRATA_VERIFY_DEVICE_HITS"));
+        const auto t11 = nv_default_env(7, 5, false, 11ull << 30);
+        CHECK(t11.size() == 16 && find(t11, "STRATA_ADAPT_FETCH") && *find(t11, "STRATA_ADAPT_FETCH") == "2");
+        CHECK(!find(t11, "STRATA_VERIFY_DEVICE_HITS"));
+        const auto t16 = nv_default_env(7, 5, false, 16ull << 30);
+        CHECK(t16.size() == 15 && !find(t16, "STRATA_ADAPT_FETCH") && !find(t16, "STRATA_VERIFY_DEVICE_HITS"));
+        const auto t24 = nv_default_env(7, 5, false, 24ull << 30);
+        CHECK(t24.size() == 16 && find(t24, "STRATA_VERIFY_DEVICE_HITS") && *find(t24, "STRATA_VERIFY_DEVICE_HITS") == "1");
+        CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
+        CHECK(nv_default_env(7, 5, true).empty());
+        put("STRATA_SM75_PERF", "0");
+        CHECK(nv_default_env(7, 5, false).empty());
+        put("STRATA_SM75_PERF", "1");
+        CHECK(nv_default_env(7, 5, false).size() == 15);
+        unset("STRATA_SM75_PERF");
+    }
+    // sm_100 gets nothing from this file; the sm_86 / sm_60 tables are unchanged by the flag
     CHECK(nv_default_env(10, 0, false).empty());
-    CHECK(nv_default_env(7, 5, false).empty());
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
         CHECK(!a.empty() && a == b);               // STRATA_DEFAULTS=026 does not touch the 2026-10 sm_86 table

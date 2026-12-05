@@ -28,6 +28,7 @@
 #include "strata/prefill/warm_policy.hpp"
 #include "strata/prefill/share_rules.hpp"
 #include "strata/core/arch_defaults.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/kfd_quiet.hpp"   // LOAD: the first prompt's buffers at init (integrated gfx11, Linux HIP)
 #include <atomic>
@@ -2440,6 +2441,22 @@ void warm_gemm_libraries(int device) {
     int prev = 0;
     if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     if (prev != device && cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    bool warm_bf16 = true;
+    int warm_cc = 0;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    // Turing (sm_75) and older NVIDIA GPUs have no native BF16 Tensor Cores: warming cuBLAS's legacy SIMT BF16
+    // fallback library can stall startup for ~16 s on RTX 2080 Ti, and BF16 products on sm_75 route through FP16 TC.
+    {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess) {
+            warm_cc = strata::cc_of(maj, mnr);
+            if (warm_cc > 0 && warm_cc < 80) warm_bf16 = false;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     const auto t0 = std::chrono::steady_clock::now();
     constexpr int64_t T = 64, Nn = 64, K = 320;
     uint16_t *x = nullptr, *w = nullptr;
@@ -2454,7 +2471,7 @@ void warm_gemm_libraries(int device) {
         if (ok) {
             cudaMemsetAsync(x, 0, (size_t) T * K * 2, st);
             cudaMemsetAsync(w, 0, (size_t) Nn * K * 2, st);
-            gm.bf16(x, w, y, T, Nn, K);
+            if (warm_bf16) gm.bf16(x, w, y, T, Nn, K);
             gm.f16(x, w, y, T, Nn, K);
             cudaStreamSynchronize(st);
         }
@@ -2465,9 +2482,15 @@ void warm_gemm_libraries(int device) {
     if (y) cudaFree(y);
     if (st) cudaStreamDestroy(st);
     if (prev != device) cudaSetDevice(prev);
-    if (ok)
-        std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
-                     device, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    if (ok) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (warm_bf16)
+            std::fprintf(stderr, "strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU %d in %.0f ms (STRATA_PREFILL_WARM=0 skips)\n",
+                         device, ms);
+        else
+            std::fprintf(stderr, "strata prefill: warmed the FP16 GEMM library on GPU %d in %.0f ms (skipped BF16 on sm_%d; STRATA_PREFILL_WARM=0 skips)\n",
+                         device, ms, warm_cc);
+    }
 }
 
 bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, core::SessionState& ss,

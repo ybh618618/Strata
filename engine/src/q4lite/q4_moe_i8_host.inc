@@ -4,8 +4,10 @@
 bool tc8_available(int dev) { return grouped_tc_available(dev); }   // wave32 WMMA: gfx11 / gfx12
 #else
 bool tc8_available(int dev) {
-    int maj = 0;
-    return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8;
+    int maj = 0, mnr = 0;
+    return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+           (maj > 7 || (maj == 7 && mnr >= 5));
 }
 #endif
 
