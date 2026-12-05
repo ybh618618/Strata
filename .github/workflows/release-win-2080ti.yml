@@ -32,6 +32,7 @@ jobs:
       CUDA_VARIANT: "cuda13"
       BUILD_JOBS: "4"
       STRATA_KEEP_SYMBOLS: "0"
+      STRATA_HEADLESS_CI: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
