@@ -26,18 +26,16 @@ namespace strata::q4lite {
 inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx, S = E.slots();
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=1 loop=0 batch_slots=%d%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", S, cfg.extra_info.c_str());
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d image_solo=1 loop=0 batch_slots=%d%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, S, cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
+    bool mm_dirty = false;   // the engine's M-RoPE table holds a picture request's positions (picture requests run alone, as the single request)
     enum class St { Idle, Prefill, Decode };
     struct Sl {
         St st = St::Idle;
         GenReq q;
         std::vector<int> tok;       // the slot's conversation: the prompt and what it generated (the last token is pending: not fed yet while decoding)
-        std::vector<ImgTag> imgs;   // resident image tags for prefix reuse
-        VisionPrompt vp;            // active vision embeddings during BGENI prefill
-        bool has_vis = false;
         int fed = 0;                // positions of tok that are resident (== E.slot_pos(k) when valid)
         int T0 = 0, start = 0, done = 0, made = 0, limit = 0, pending = -1, goal = 0;   // goal: where the read of the prompt ends (T0)
         std::mt19937_64 rng;
@@ -65,20 +63,20 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     auto solo = [&](const std::string& gline) -> int {
         GenReq q;
         std::string perr;
-        if (!parse_gen(gline, q, perr)) { proto("ERR %s", perr.c_str()); return 0; }
         in.stop.store(false);
-        if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return 0; }
+        if (!parse_gen(gline, q, perr)) { proto("ERR %s", perr.c_str()); return 0; }
+        const double t_pic0 = now_s();
+        MmPrompt mp;
+        const int pr = pictures_prepare(E, cfg, q, mp);   // pictures: encoded here, the run expanded, the M-RoPE table built (a single request only: the table is the engine's one)
+        if (pr < 0) return 0;
+        const bool mm_req = pr > 0;
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); return 0; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return 0; }
-        VisionPrompt vp;
-        if (q.is_geni) {
-            std::string verr;
-            if (!load_vision_prompt(q.emb_path, q.ids, E.hidden_dim(), E.mrope_cells(), q.img_keys, vp, verr)) { proto("ERR %s", verr.c_str()); return 0; }
-        }
         Sl& s = sl[0];
         E.select_slot(0);
+        { bool mf = false; if (mm_table_for(E, mm_req, mp, mm_dirty, err, mf)) { s.tok.clear(); s.fed = 0; } if (mf) { proto("ERR image: %s", err.c_str()); return 1; } }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int limit = std::min(q.max_new, std::max(0, max_ctx - T0 - 1));
         int common = 0;
@@ -86,32 +84,26 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int m = std::min<int>(static_cast<int>(s.tok.size()), T0);
             while (common < m && s.tok[common] == q.ids[common]) ++common;
         }
-        common = vision_prefix_common(common, s.imgs, vp.imgs);
         int start = 0;
-        if (s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
-        if (start == 0) { E.reset(); s.fed = 0; s.imgs.clear(); }
-        if (q.is_geni) {
-            if (!E.set_mrope_table(vp.mrope.data(), E.mrope_cells(), err)) { proto("ERR mrope: %s", err.c_str()); return 1; }
-        } else {
-            if (!E.reset_mrope_table(err)) { proto("ERR mrope: %s", err.c_str()); return 1; }
-        }
-        s.imgs = vp.imgs;
+        if (!mm_req && s.fed > 0 && E.pos() == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
+        if (start == 0) { E.reset(); s.fed = 0; }
         if (spec) spec->resume_at(start);
         s.tok.assign(q.ids.begin(), q.ids.end());
         if (start > 0) proto("RESUME %d", start);
-        const double t0 = now_s();
+        const double t0 = mm_req ? t_pic0 : now_s();   // the prompt time of a picture request includes encoding the pictures
         int done = start, last_off = 0, last_n = 0;
         bool cancelled = false;
         std::vector<float> lg;
-        if (q.is_geni) E.set_vision_embeds(&vp);
+        std::vector<const float*> crow;
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
+            if (mm_req) chunk_rows(E, mp, done, n, crow);
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));
-            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { E.set_vision_embeds(nullptr); proto("ERR forward: %s", err.c_str()); return 1; }
-            if (spec) {
+            if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
+            if (spec && !mm_req) {
                 if (last) { last_off = done; last_n = n; }
-                else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) { E.set_vision_embeds(nullptr); proto("ERR mtp: %s", err.c_str()); return 1; }
+                else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) { proto("ERR mtp: %s", err.c_str()); return 1; }
             }
             done += n;
             s.fed = done;
@@ -119,7 +111,6 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
         }
-        E.set_vision_embeds(nullptr);
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (s.fed - start) / std::max(1e-9, prompt_ms / 1000.0));
@@ -139,7 +130,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             if (is_eos(next)) { finish = "stop"; break; }
             if (in.stop.load()) { finish = "cancel"; break; }
             if (made >= limit) break;
-            if (spec && made == 1) {
+            if (spec && !mm_req && made == 1) {
                 SpecSampling sp;
                 sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
                 sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
@@ -166,7 +157,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             s.fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.imgs.clear(); s.fed = 0; E.reset(); E.reset_mrope_table(err); if (spec) spec->reset(); }
+        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.reset(); if (spec) spec->reset(); }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
@@ -185,16 +176,19 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         std::string perr;
         if (!parse_gen((co ? "GEN 1" : (is_bgeni ? "GENI" : "GEN")) + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
         if (k < 0 || k >= S || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
-        if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return; }
+        if (q.has_image) { proto("ERR image: a picture request runs as a single request (GEN) while no other request is running"); return; }
+        if (mm_dirty) {   // the last single request was a picture: the identity table back, and slot 0 starts over (its cells were rotated by the picture's positions)
+            std::string e2;
+            bool mf = false;
+            const MmPrompt none;
+            mm_table_for(E, false, none, mm_dirty, e2, mf);
+            if (mf) { proto("ERR image: %s", e2.c_str()); return; }
+            sl[0].tok.clear(); sl[0].fed = 0; sl[0].colg_ok = false;
+        }
         const int T0 = static_cast<int>(q.ids.size());
         if (T0 == 0) { proto("ERR empty prompt"); return; }
         if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return; }
         for (int t : q.ids) if (t < 0 || t >= V) { proto("ERR token id out of range (vocab %d)", V); return; }
-        VisionPrompt vp;
-        if (q.is_geni) {
-            std::string verr;
-            if (!load_vision_prompt(q.emb_path, q.ids, E.hidden_dim(), E.mrope_cells(), q.img_keys, vp, verr)) { proto("ERR %s", verr.c_str()); return; }
-        }
         if (!co) in.stop.store(false);   // a STOP that ended the single request just before this BGEN (the server stops the solo request and re-sends it as a slot) must not cancel this admission
         Sl& s = sl[k];
         int common = 0;
@@ -202,9 +196,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const int m = std::min<int>(static_cast<int>(s.tok.size()), T0);
             while (common < m && s.tok[common] == q.ids[common]) ++common;
         }
-        common = vision_prefix_common(common, s.imgs, vp.imgs);
         // the slot already holds exactly this prompt (a BCO read it, the logits of its last token are kept)
-        const bool same = !q.is_geni && s.colg_ok && s.fed == T0 && static_cast<int>(s.tok.size()) == T0 && common == T0 && E.slot_pos(k) == T0 && s.colg.size() >= static_cast<size_t>(V);
+        const bool same = s.colg_ok && s.fed == T0 && static_cast<int>(s.tok.size()) == T0 && common == T0 && E.slot_pos(k) == T0 && s.colg.size() >= static_cast<size_t>(V);
         if (co && same) { proto("BCOK %d %d", k, T0); return; }
         s.q = q;
         s.rng.seed(q.seed ? q.seed : std::random_device{}());
@@ -234,17 +227,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (s.fed > 0 && E.slot_pos(k) == s.fed && common >= s.fed && s.fed < T0) start = s.fed;
         E.select_slot(k);
-        if (start == 0) { E.reset(); s.fed = 0; s.imgs.clear(); }
-        if (q.is_geni) {
-            std::string merr;
-            if (!E.set_mrope_table(vp.mrope.data(), E.mrope_cells(), merr)) { proto("ERR mrope: %s", merr.c_str()); return; }
-        } else {
-            std::string merr;
-            if (!E.reset_mrope_table(merr)) { proto("ERR mrope: %s", merr.c_str()); return; }
-        }
-        s.imgs = vp.imgs;
-        s.vp = std::move(vp);
-        s.has_vis = q.is_geni;
+        if (start == 0) { E.reset(); s.fed = 0; }
         if (k == 0 && spec) spec->reset();   // slot 0 is about to move without the drafter
         s.tok.assign(q.ids.begin(), q.ids.end());
         s.start = start;
@@ -258,8 +241,6 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     // the end of an admission: the first token from the prompt's logits, then DONE and BADM
     finish_admission = [&](int k, bool cancelled) -> bool {
         Sl& s = sl[k];
-        s.vp = VisionPrompt{};
-        s.has_vis = false;
         adm.erase(std::find(adm.begin(), adm.end(), k));
         const char* finish = "length";
         int made = 0;
@@ -287,7 +268,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             else if (in.stop.load()) finish = "cancel";
             else { goes_on = true; s.pending = next; }
         }
-        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.imgs.clear(); s.fed = 0; E.select_slot(k); E.reset(); E.reset_mrope_table(err); }
+        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.select_slot(k); E.reset(); }
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=0.00 prefill_tps=%.1f", cfg.h2d_mb_per_tok,
               s.T0 - s.start > 0 ? (s.T0 - s.start) / std::max(1e-9, s.prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f 0.0 %s 0 0 %d 0 0", made, s.T0, s.prompt_ms, finish, s.start);
@@ -300,7 +281,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     auto end_slot = [&](int k, const char* finish) {
         Sl& s = sl[k];
         proto("BDONE %d %d %s %.1f", k, s.made, finish, (now_s() - s.t_dec0) * 1000.0);
-        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.imgs.clear(); s.vp = VisionPrompt{}; s.has_vis = false; s.fed = 0; E.select_slot(k); E.reset(); E.reset_mrope_table(err); }
+        if (std::string(finish) == "nonfinite") { s.tok.clear(); s.fed = 0; E.select_slot(k); E.reset(); }
         s.st = St::Idle;
     };
 
@@ -308,8 +289,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (l == "QUIT") return 1;
         if (l.empty()) return 0;
         if (l.rfind("BGEN ", 0) == 0 || l.rfind("BGENI ", 0) == 0) {
-            const size_t off = l.rfind("BGENI ", 0) == 0 ? 6 : 5;
-            const int k = std::atoi(l.c_str() + off);
+            const int k = std::atoi(l.c_str() + (l[4] == 'I' ? 6 : 5));
             if (k >= 0 && k < S && sl[k].st == St::Prefill && sl[k].co) { sl[k].held = l; return 0; }   // the slot is still reading its BCO prompt: the BGEN follows it
             admit(l, false);
             return 0;
@@ -349,9 +329,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         if (quit || (in.at_eof() && !any_busy())) break;
 
         // ---- one prompt chunk of the oldest admission
-        bool any_vis_adm = false;
-        for (int ak : adm) if (sl[ak].has_vis) { any_vis_adm = true; break; }
-        if (!any_vis_adm && (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co))) {
+        if (adm.size() > 1 || (adm.size() == 1 && sl[adm.front()].co)) {
             // several prompts at once (BGEN / BCO lines that arrived together): ONE pass over the rows of all of them, so every routed expert and dense weight is read once for all the prompts.
             // The pass holds at most one chunk of rows; the shortest remainders are served in full, the longer ones share what is left.
             std::vector<int> order(adm.begin(), adm.end());
@@ -406,9 +384,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             const bool last = s.done + n >= s.T0;
             if (!last) E.hint_next(s.q.ids.data() + s.done + n, std::min(cfg.chunk, s.T0 - s.done - n));
             s.lg.clear();
-            if (s.has_vis) E.set_vision_embeds(&s.vp);
-            if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { E.set_vision_embeds(nullptr); proto("ERR forward: %s", err.c_str()); return 1; }
-            E.set_vision_embeds(nullptr);
+            if (!E.forward(s.q.ids.data() + s.done, n, last ? 1 : 0, last ? &s.lg : nullptr, err)) { proto("ERR forward: %s", err.c_str()); return 1; }
             s.done += n;
             s.fed = s.done;
             s.prompt_ms = (now_s() - s.t_prompt0) * 1000.0;
