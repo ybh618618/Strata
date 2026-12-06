@@ -1086,7 +1086,8 @@ class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: no flag, no key, no file, one plain sentence."""
 
     def test_the_install_leaves_out_what_the_engine_does_not_take(self):
-        rc, w, says, fetched, _ = Install.run_install(Install())
+        with mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, {"vision": False}):
+            rc, w, says, fetched, _ = Install.run_install(Install())
         cfg = w["cfg"]
         for flag in ("--native", "--ctx", "--vision", "--mtp", "--spec", "--loop", "--loop-file"):
             self.assertNotIn(flag, cfg["args"], flag)                           # the sidecar is a config key, never a flag in "args"
@@ -1114,17 +1115,17 @@ class StrataFlagsComing(unittest.TestCase):
 
     def test_the_catalog_and_the_plan_leave_them_out_too(self):
         s = M.Strata(HERE.parent)
-        with mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
-            size = s.qwen4_size("qwen4-35b-a3b", "Compact")
-        self.assertFalse(size["vision"])                                          # no picture option for a .strata build yet
-        names = qwen4_family.files_of("Compact", vision=False, mtp=True, ple="Q4")          # the draft layer (0.35 GB) is in the default set
-        self.assertEqual(size["download_gb"], round(sum(qwen4_family.size_of(n) for n in names) / 1e9, 1))
-        with tempfile.TemporaryDirectory() as d:
-            files = M.expected_files(setup, "qwen4-35b-a3b", "Compact", Path(d), True)
-            self.assertNotIn(qwen4_family.VISION_FILE, [Path(f["path"]).name for f in files])
-        with mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY):
+        with mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, {"vision": False}):
             with mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
-                self.assertTrue(s.qwen4_size("qwen4-35b-a3b", "Compact")["vision"])
+                size = s.qwen4_size("qwen4-35b-a3b", "Compact")
+            self.assertFalse(size["vision"])
+            names = qwen4_family.files_of("Compact", vision=False, mtp=True, ple="Q4")
+            self.assertEqual(size["download_gb"], round(sum(qwen4_family.size_of(n) for n in names) / 1e9, 1))
+            with tempfile.TemporaryDirectory() as d:
+                files = M.expected_files(setup, "qwen4-35b-a3b", "Compact", Path(d), True)
+                self.assertNotIn(qwen4_family.VISION_FILE, [Path(f["path"]).name for f in files])
+        with mock.patch.dict(os.environ, {qwen4_family.SHOW_ENV: "1"}):
+            self.assertTrue(s.qwen4_size("qwen4-35b-a3b", "Compact")["vision"])
 
 
 class BlackwellCudaChoice(unittest.TestCase):
@@ -1287,7 +1288,7 @@ class VisionNeverBlocks(unittest.TestCase):
                     self.assertEqual(args[args.index("--model") + 1] if "--model" in args else model, model)
                     if model in qwen4_family.BUILDS and vision in ("yes", "gpu", "cpu"):
                         i = args.index("--vision") if "--vision" in args else -1
-                        self.assertTrue(i < 0 or args[i + 1] in ("no", "none"), (model, vision, args))      # off on the standalone host (the engine reads no pictures yet), nothing said
+                        self.assertTrue(i >= 0 and args[i + 1] == vision, (model, vision, args))            # enabled on CUDA standalone host
 
     def test_the_old_error_is_gone(self):
         src = (HERE / "strata_mcp.py").read_text(encoding="utf-8")

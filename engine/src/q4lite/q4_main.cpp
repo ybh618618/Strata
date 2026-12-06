@@ -64,7 +64,8 @@ struct Opts {
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
 #endif
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
-    bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
+    bool spec_host = false, spec_eager = false, info = false, info_kv = false, vision = false, version = false, capture = false, nan_check = true, profile = false;
+    std::string vision_path;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
     std::string eos_csv, bench_win;
@@ -94,7 +95,7 @@ struct Opts {
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
 int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
-        {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
+        {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
         {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1},   // (--ple-io is a real flag since strp; --batch is --parallel's alias)
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
@@ -175,14 +176,25 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--max-tokens") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
         else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
         else if (a == "--device") o.device = std::atoi(next());
-        else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4
-            const std::string v = next();
-            if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3; else if (v == "q4_0" || v == "q4") o.kv_format = 4;
-            else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4 or q4_0\n"); return false; }
+        else if (a == "--kv") {   // fp16 | int8 | fp8 | k8v4 | q4_0, or bare `--info FILE --kv` probe
+            if (o.info && (i + 1 >= argc || argv[i + 1][0] == '-')) {
+                o.info_kv = true;
+            } else {
+                const std::string v = next();
+                if (v == "fp16") o.kv_format = 0; else if (v == "int8") o.kv_format = 1; else if (v == "fp8") o.kv_format = 2; else if (v == "k8v4") o.kv_format = 3; else if (v == "q4_0" || v == "q4") o.kv_format = 4;
+                else { std::fprintf(stderr, "--kv must be fp16, int8, fp8, k8v4 or q4_0\n"); return false; }
+            }
+        }
+        else if (a == "--vision") {
+            o.vision = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') o.vision_path = argv[++i];
         }
         else if (a == "--top") o.top = std::atoi(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
-        else if (a == "--info") o.info = true;
+        else if (a == "--info") {
+            o.info = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-' && o.model.empty()) o.model = argv[++i];
+        }
         else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
@@ -290,6 +302,10 @@ int main(int argc, char** argv) {
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
     if (o.info) {
+        if (o.info_kv) {
+            std::printf("arch=qwen4exp_q4_lite layers=%d vocab=%d mtp=1 loop=1 images=1\n", man.cfg.n_layers, man.cfg.V);
+            return 0;
+        }
         std::string derr;
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());

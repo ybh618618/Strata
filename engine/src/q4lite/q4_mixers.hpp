@@ -36,6 +36,8 @@ public:
     virtual int slots() const { return 1; }
     virtual void set_slot(int k) { (void)k; }
     virtual void reset_slot(int k) { (void)k; reset(); }
+    // Vision M-RoPE: per-slot device table [max_ctx][3] (t, h, w) and whether that slot has non-identity positions
+    virtual void set_slot_mrope(int slot, const int32_t* d_tab, bool custom) { (void)slot; (void)d_tab; (void)custom; }
     virtual bool gdn_batch(int il, const float* x, const float* xr, int B, const int* slots, const int* pos, float* y, cudaStream_t s, std::string& err) {
         (void)il; (void)x; (void)xr; (void)B; (void)slots; (void)pos; (void)y; (void)s; err = "gdn_batch: not supported"; return false;
     }

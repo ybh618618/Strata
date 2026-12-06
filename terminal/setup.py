@@ -8154,10 +8154,12 @@ def qwen4_off_cleaner(a, loop_on: bool):
         if cfg.get("arch") != qwen4_family.ARCH:
             return
         said_loop, said_mtp = getattr(a, "loop", None), qwen4_mtp_choice(a)
-        if said_loop != "on" or not loop_on:                   # Loop is opt-in (qwen4_family.DEFAULT_LOOP off, `--loop on` asks): a run that does not ask leaves it OFF, so a re-setup after Off, from a host that never sends `--loop off`, does not bring it back
-            for key in (qwen4_family.LOOP_CONFIG_KEY, qwen4_family.LOOP_DIRECT_CONFIG_KEY):
+        if qwen4_family.loop_passes_of(said_loop) < 2 or not loop_on:    # Loop is opt-in (qwen4_family.DEFAULT_LOOP off, `--loop on|2|3` asks): a run that does not ask leaves it OFF
+            for key in (qwen4_family.LOOP_CONFIG_KEY, qwen4_family.LOOP_PASSES_CONFIG_KEY, qwen4_family.LOOP_DIRECT_CONFIG_KEY):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(qwen4_family.ALL_LOOP_FLAGS))
+        if not qwen4_vision_wanted(a):
+            cfg.pop("vision", None)
         if said_mtp == "off":
             for key in (qwen4_family.MTP_CONFIG_KEY, qwen4_family.MTP_MODE_KEY, qwen4_family.MTP_SPEC_CONFIG_KEY):
                 cfg.pop(key, None)
@@ -12023,7 +12025,7 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if gguf.is_file() else None
 
 
-def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
+def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None, loop_passes: int = 0):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
     qwen4_family.gguf_engine_args (the same for every quant)."""
@@ -12142,7 +12144,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
         mmproj = None
     spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
-    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
+    eff_passes = loop_passes if loop_passes in qwen4_family.LOOP_PASSES_CHOICES else qwen4_family.LOOP_STEPS
+    args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, loop_passes=eff_passes, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
@@ -12155,6 +12158,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             cfg["own_gguf_files"] = {r: str(p) for r, p in mapped_files.items()}
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+        cfg[qwen4_family.LOOP_PASSES_CONFIG_KEY] = eff_passes
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if mmproj is not None:                                              # pictures: strata-vision reads the mmproj on the CPU, the server adds --vision (docs/QWEN4_35B.md section 10)
         cfg["vision"] = {"exe": str(reader), "mmproj": str(mmproj), "model": str(trunk), "gpu": False, "max_tokens": vision_tokens(getattr(a, "vision_tokens", None), "cpu", None),
@@ -12198,14 +12202,21 @@ def qwen4_effort(a) -> str:
     return qwen4_family.effort_of(getattr(a, "effort", None)) or qwen4_family.effort_of(getattr(a, "thinking", None)) or qwen4_family.DEFAULT_EFFORT
 
 
-def qwen4_loop_wanted(a, build=None, backend=None) -> bool:
-    """Loop (2 steps: the model runs each word twice): `--loop on|off`, off unless asked (qwen4_family.DEFAULT_LOOP).  Its file is fetched only when it is on, and it counts only where the engine
-    supports it for this build and backend (qwen4_family.LOOP_READY)."""
+def qwen4_loop_passes(a, build=None, backend=None) -> int:
+    """Loop (2 or 3 steps): `--loop off|on|2|3`, off unless asked (qwen4_family.DEFAULT_LOOP).  Returns 0 (off), 2 or 3."""
     word = getattr(a, "loop", None)
-    if word == "on" and not qwen4_family.loop_ready(build, backend):
-        warn(qwen4_family.loop_coming_note(build, backend))       # coming: --loop on behaves as off (no key, no flags, no download)
-        return False
-    return word == "on" if word in ("on", "off") else bool(qwen4_family.DEFAULT_LOOP)
+    passes = qwen4_family.loop_passes_of(word)
+    if passes >= 2 and not qwen4_family.loop_ready(build, backend):
+        warn(qwen4_family.loop_coming_note(build, backend))       # coming: --loop on|2|3 behaves as off (no key, no flags, no download)
+        return 0
+    if word in ("on", "off", "2", "3"):
+        return passes
+    return qwen4_family.LOOP_STEPS if qwen4_family.DEFAULT_LOOP else 0
+
+
+def qwen4_loop_wanted(a, build=None, backend=None) -> bool:
+    """Loop (2 or 3 steps): True when Loop is requested and supported for this build and backend."""
+    return qwen4_loop_passes(a, build, backend) >= 2
 
 
 def qwen4_ple_choice(a) -> str | None:
@@ -12237,10 +12248,10 @@ def qwen4_optional(a, name: str, folder: Path, own: bool, model: Path | None, ex
         return None
 
 
-def qwen4_engine_args(model, ple, loop, vision, ctx, kv=None, backend=None) -> list:
+def qwen4_engine_args(model, ple, loop, vision, ctx, kv=None, backend=None, loop_passes: int | None = None) -> list:
     """The engine arguments of a Qwen4-35B-A3B start: the files and the context, from qwen4_family.engine_args (the ONE table of flags).  The MTP sidecar is NOT in them: it is kept in the run config's
     `qwen4_mtp` (Control reads an `--mtp <folder>` as Flash-Next's draft layer) and turned into the engine's flags at the start."""
-    return qwen4_family.engine_args(model, ple=ple, loop=loop, vision=vision, ctx=ctx, kv=kv, backend=backend)
+    return qwen4_family.engine_args(model, ple=ple, loop=loop, loop_passes=loop_passes, vision=vision, ctx=ctx, kv=kv, backend=backend)
 
 
 def qwen4_pick_engine(a, gpu, hip, backend: str) -> None:
@@ -12343,6 +12354,29 @@ def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
     return paths["mmproj"].is_file()
 
 
+def qwen4_strata_vision(vision_strata: Path | None) -> Path | None:
+    """The picture reader of a .strata tier on CUDA/Linux/Windows: qwen4_vision_strata_to_gguf.py writes mmproj-Qwen4-35B-A3B-Vision.gguf beside Vision.strata once.
+    Optional: a missing tool or any failure is one warning and None (pictures off), never a failed install."""
+    if vision_strata is None or not Path(vision_strata).is_file():
+        return None
+    mmproj = qwen4_family.vision_mmproj_path(vision_strata)
+    if qwen4_fresh(mmproj, vision_strata):
+        return mmproj
+    tool = ROOT / qwen4_family.VISION_TOOL
+    if not tool.is_file():
+        warn(f"the tool that converts the picture reader ({qwen4_family.VISION_TOOL}) is not in this Strata: pictures are off for this build")
+        return None
+    try:
+        qwen4_ensure_zstd()
+        mmproj.parent.mkdir(parents=True, exist_ok=True)
+        say("  Converting the picture reader ...")
+        run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(mmproj)])
+    except (SystemExit, subprocess.SubprocessError, OSError) as e:
+        warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
+        return None
+    return mmproj if mmproj.is_file() else None
+
+
 def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_strata: Path | None) -> bool:
     """Step 6 of a .strata tier on a Mac (Q4-METAL's chain, once per model, each step skipped when its output is newer than its inputs):
     1) the HF directory the converter reads (tokenizer-compat/ and generation_config.json from the flat tokenizer files),
@@ -12381,7 +12415,7 @@ def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_str
     return paths["mtp_gguf"].is_file()
 
 
-def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, folder, own, vram_gib, ram_gib, unified, mtp_mode, effort, ple_asked, kv, vision=False, loop_on=False):
+def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, folder, own, vram_gib, ram_gib, unified, mtp_mode, effort, ple_asked, kv, vision=False, loop_on=False, loop_passes: int = 0):
     """Steps 2-7 for a .strata tier (Compact / Balanced / Ultra) on a Mac (Metal): the files from the configured source or the folder, the tier's dense half converted to a qwen4exp GGUF beside the
     .strata (strata_control/qwen4_family.py METAL_*, Q4-METAL's chain), and the run config for the Metal engine `strata` of the component strata-q4-lite (the .strata experts are read in place, so the file
     stays where it is).  The draft layer (MTP) is on by default (`--spec 2 --mtp <rt>`); pictures are on by default too (Vision.strata converted to the mmproj, the "vision" section of the config);
@@ -12459,7 +12493,8 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
     if getattr(a, "kv", None):
         warn("--kv is not used on a Mac: its engine keeps the K/V cache in int8 whatever is asked")
-    cfg = {"exe": engine_exe(eng), "args": qwen4_family.metal_engine_args(mp, ple_path, ctx, vision_ok, loop_path, model), "cwd": str(ROOT), "tokenizer": str(mp["pack"] / "tokenizer"), "model_name": qwen4_family.model_key(model),
+    eff_passes = loop_passes if loop_passes in qwen4_family.LOOP_PASSES_CHOICES else qwen4_family.LOOP_STEPS
+    cfg = {"exe": engine_exe(eng), "args": qwen4_family.metal_engine_args(mp, ple_path, ctx, vision_ok, loop_path, model, loop_passes=eff_passes), "cwd": str(ROOT), "tokenizer": str(mp["pack"] / "tokenizer"), "model_name": qwen4_family.model_key(model),
            "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
     if mtp_ok:
@@ -12468,6 +12503,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = qwen4_fit.mtp_spec_k((gpu or {}).get("name"), model, "metal")
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                # absent = Loop off
+        cfg[qwen4_family.LOOP_PASSES_CONFIG_KEY] = eff_passes
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if vision_ok:                                                       # pictures: strata-vision reads the converted mmproj with the Metal tower (the server adds --vision handling)
         cfg["vision"] = qwen4_family.metal_vision_section(reader, mp, vision_tokens(getattr(a, "vision_tokens", None), "gpu", None))
@@ -12531,7 +12567,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             menu = menu + list(qwen4_family.GGUF_BUILDS)
             model = menu[int(ask("Which build?", [str(i) for i in range(1, len(menu) + 1)], str(menu.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
-    loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
+    loop_passes = qwen4_loop_passes(a, model, backend)   # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
+    loop_on = loop_passes >= 2
     kv, kv_note = qwen4_family.kv_word(getattr(a, "kv", None), model, backend)        # the K/V format: the GGUF build int8 by default, the .strata builds fp16 only (qwen4_family.KV_CHOICES)
     if kv_note:
         warn(kv_note)
@@ -12560,10 +12597,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     own = bool(getattr(a, "gguf_dir", None))
     if qwen4_family.is_gguf_build(model):              # the fourth build: Unsloth's GGUF, prepared at install (its own steps 2-7 below)
         return install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, backend=backend, vram_gib=vram_gib, ram_gib=ram_gib,
-                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, ple_asked=ple_asked, kv=kv)
+                                  unified=unified, vision=vision, mtp_mode=mtp_mode, effort=effort, loop_on=loop_on, loop_passes=loop_passes, ple_asked=ple_asked, kv=kv)
     if qwen4_family.uses_metal_converter(model, backend):         # a .strata tier on a Mac: converted at install, runs on `strata` (Q4-METAL's flow: install_qwen4_metal)
         return install_qwen4_metal(a, family, fam, gpu, port, adopted, model=model, ctx=ctx, tag=tag, folder=folder, own=own, vram_gib=vram_gib, ram_gib=ram_gib, unified=unified, mtp_mode=mtp_mode,
-                                   effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on)
+                                   effort=effort, ple_asked=ple_asked, kv=kv, vision=vision, loop_on=loop_on, loop_passes=loop_passes)
     local_native = None
     if own and Path(a.gguf_dir).is_file() and Path(a.gguf_dir).suffix.lower() == ".strata" and Path(a.gguf_dir).name not in qwen4_family.FILES:
         local_native = Path(a.gguf_dir)                # the person's own .strata (a fine-tune or another build): used as it is, never hash-checked
@@ -12642,14 +12679,26 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_path.name})" if mtp_path is not None else "MTP: off")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, model_path, extra, "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
-    args = qwen4_engine_args(model_path, paths.get(qwen4_family.ple_file(ple)), loop_path, vis_path, ctx, kv=kv, backend=backend)      # `--kv int8` once the host takes the flag (qwen4_family.KV_READY)
+    eff_passes = loop_passes if loop_passes in qwen4_family.LOOP_PASSES_CHOICES else qwen4_family.LOOP_STEPS
+    args = qwen4_engine_args(model_path, paths.get(qwen4_family.ple_file(ple)), loop_path, vis_path, ctx, kv=kv, backend=backend, loop_passes=eff_passes)      # `--kv int8` once the host takes the flag (qwen4_family.KV_READY)
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+    if vis_path is not None:
+        mmproj_path = qwen4_strata_vision(vis_path)
+        reader = (Path(eng) / VEXE) if eng else None
+        if mmproj_path is not None and reader is not None and reader.is_file():
+            use_gpu = getattr(a, "vision", None) != "cpu"
+            cfg["vision"] = qwen4_family.strata_vision_section(reader, mmproj_path, model_path, gpu=use_gpu,
+                                                               max_tokens=vision_tokens(getattr(a, "vision_tokens", None), "gpu" if use_gpu else "cpu", None),
+                                                               threads=None if use_gpu else vision_threads())
+        elif mmproj_path is not None and (reader is None or not reader.is_file()):
+            warn(f"the picture reader program ({VEXE}) is not in the engine package yet: pictures are off for now")
     if backend != "cuda":
         cfg["backend"] = backend
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)                          # absent = Loop off
+        cfg[qwen4_family.LOOP_PASSES_CONFIG_KEY] = eff_passes
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     if mtp_path is not None:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
@@ -14332,7 +14381,7 @@ def main() -> int:
     ap.add_argument("--cpu-coexec", type=int, metavar="N", help="Ling-3.2-Air only: N CPU threads work on experts that are not on the card (bit-identical answers; off unless you ask)")
     ap.add_argument("--thinking", choices=list(ling32_family.THINKING), metavar="on|off",
                     help="Ling-3.2-Air and Qwen4-35B-A3B only: whether it thinks before it answers (default: off; a request can ask the other way). For Qwen4-35B-A3B on = --effort high, off = --effort off")
-    ap.add_argument("--loop", choices=("on", "off"), metavar="on|off",
+    ap.add_argument("--loop", choices=("on", "off", "2", "3"), metavar="off|on|2|3",
                     help="Qwen4-35B-A3B only: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     ap.add_argument("--effort", choices=list(qwen4_family.EFFORTS), metavar="off|low|high|xhigh",
                     help="Qwen4-35B-A3B only: how much it thinks before it answers (default: " + qwen4_family.DEFAULT_EFFORT + ", the model's own; a request can ask the other way)")

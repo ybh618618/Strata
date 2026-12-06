@@ -14,6 +14,9 @@ imports from the toolkit), --verify and binary_deps.py.
 
 Settings (environment, all optional):
   STRATA_CMAKE_EXTRA  more engine configure arguments (they come last on the configure line)
+  STRATA_USE_SCCACHE  set to 1 to pass CMP0141=Embedded + CMAKE_CUDA_COMPILER_LAUNCHER=sccache to strata, strata-q4-lite, and strata-vision
+  STRATA_VISION_CMAKE_EXTRA  more configure arguments forwarded to build_vision_windows.bat
+  PREBUILT_VISION_EXE optional path to an already-built strata-vision.exe (skips running build_vision_windows.bat)
   BUILD / BUILD_VISION_DIR / OUT   the engine build folder, the reader's build folder, the package folder
   ARCHS               the architecture list instead of the variant's (semicolons, e.g. 120; the last one also gets PTX), as in build_cuda_linux.sh
   BUILD_JOBS          compile jobs (default 6: the CUDA compiler takes several GB of RAM per job)
@@ -80,12 +83,29 @@ def configure_args(src: Path, build: Path, variant: str, cuda: Path, extra: list
             "-DCUDAToolkit_ROOT=" + cu]
     if keep_symbols():
         args.append("-DSTRATA_KEEP_SYMBOLS=ON")        # /Z7 + /DEBUG (+ /OPT:REF /OPT:ICF): the machine code is the one without it; the PDBs are kept below
-    return args + extra
+    return args + sccache_cmake_args(extra) + extra
 
 
 def keep_symbols() -> bool:
     """The release keeps a PDB per exe (owner decision 2026-11-25); STRATA_KEEP_SYMBOLS=0 builds without (a test build)."""
     return os.environ.get("STRATA_KEEP_SYMBOLS", "1") != "0"
+
+
+def use_sccache() -> bool:
+    """Opt-in sccache CUDA + MSVC embedded debug info (/Z7 via CMP0141) for CI caching."""
+    return os.environ.get("STRATA_USE_SCCACHE", "0") == "1"
+
+
+def sccache_cmake_args(existing: list[str] | None = None) -> list[str]:
+    if not use_sccache():
+        return []
+    present = set(existing or ())
+    wanted = [
+        "-DCMAKE_POLICY_DEFAULT_CMP0141=NEW",
+        "-DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded",
+        "-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache",
+    ]
+    return [a for a in wanted if a not in present]
 
 
 def engine_targets(cmake: str, build: Path, env=None) -> list[str]:
@@ -210,7 +230,8 @@ def main(argv: list[str]) -> int:
         qb = Path(os.environ.get("Q4LITE_BUILD") or src / ("build-q4lite-win-" + variant))
         q4lite_archs = ";".join(str(a) for a in archs) if os.environ.get("ARCHS") else Q4LITE_ARCHS[variant]
         run([cmake, "-G", "Ninja", "-S", str(ENGINE_SRC / "src" / "q4lite"), "-B", str(qb), "-DCMAKE_BUILD_TYPE=Release",
-             "-DQ4LITE_CUDA_ARCH=" + q4lite_archs, "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()], env)
+             "-DQ4LITE_CUDA_ARCH=" + q4lite_archs, "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix(),
+             *sccache_cmake_args()], env)
         run([cmake, "--build", str(qb), "-j", jobs, "--target", "strata-q4-lite"], env)
         q4lite_exe = qb / "strata-q4-lite.exe"
         if not q4lite_exe.is_file():
@@ -243,13 +264,29 @@ def main(argv: list[str]) -> int:
         (stage / "BUILD.json").write_text(json.dumps({"version": version, "source": "packaging/build_cuda_windows.py", "commit": commit[:12],
                                                       "archs": list(archs), "ptx": True, "cuda": cu, "vision": "gpu-cuda" + cu.split(".")[0],
                                                       "portable": True}, indent=1), encoding="utf-8")
-        venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
-        if keep_symbols():
-            venv["STRATA_SYM_CMAKE"] = "-DSTRATA_KEEP_SYMBOLS=ON"
-        run(["cmd", "/d", "/c", str(PACKAGING / "build_vision_windows.bat"), variant, str(stage)], venv)   # writes vision_archs
-        if keep_symbols():
-            run([sys.executable, str(PACKAGING / "keep_symbols.py"), "pe", "--out", str(symbols), "--pdb-dir", str(vision_dir / "bin"), "--require",
-                 str(vision_dir / "bin" / "strata-vision.exe")], env)
+        prebuilt_vision = (os.environ.get("PREBUILT_VISION_EXE") or "").strip()
+        if prebuilt_vision:
+            prebuilt_path = Path(prebuilt_vision)
+            if not prebuilt_path.is_file():
+                fail("PREBUILT_VISION_EXE not found: %s" % prebuilt_path)
+            shutil.copy2(prebuilt_path, stage / "strata-vision.exe")
+            run([sys.executable, str(PACKAGING / "package_engine.py"), "--stamp-vision", str(stage),
+                 "--vision-archs", ";".join(str(a) for a in archs)], env)
+            print("using prebuilt strata-vision.exe: %s" % prebuilt_path, flush=True)
+            if keep_symbols():
+                run([sys.executable, str(PACKAGING / "keep_symbols.py"), "pe", "--out", str(symbols),
+                     "--pdb-dir", str(prebuilt_path.parent), "--require", str(prebuilt_path)], env)
+        else:
+            venv = dict(env, VISION_BUILD_DIR=str(vision_dir), BUILD_JOBS=jobs, VISION_ARCHS=";".join(str(a) for a in archs))
+            if keep_symbols():
+                venv["STRATA_SYM_CMAKE"] = "-DSTRATA_KEEP_SYMBOLS=ON"
+            vision_extra = (os.environ.get("STRATA_VISION_CMAKE_EXTRA") or "").strip()
+            if vision_extra:
+                venv["STRATA_VISION_CMAKE_EXTRA"] = vision_extra
+            run(["cmd", "/d", "/c", str(PACKAGING / "build_vision_windows.bat"), variant, str(stage)], venv)   # writes vision_archs
+            if keep_symbols():
+                run([sys.executable, str(PACKAGING / "keep_symbols.py"), "pe", "--out", str(symbols), "--pdb-dir", str(vision_dir / "bin"), "--require",
+                     str(vision_dir / "bin" / "strata-vision.exe")], env)
         out.mkdir(parents=True, exist_ok=True)
         py = sys.executable
         cmd = [py, str(PACKAGING / "package_engine.py"), "--src", str(stage), "--backend", "cuda", "--version", version, "--out", str(out),

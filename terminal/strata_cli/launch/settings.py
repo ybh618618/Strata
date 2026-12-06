@@ -35,8 +35,8 @@ MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air and Qwen4-35B
 PLE_MODES = ("q4", "q8")
 #: Qwen4-35B-A3B thinking effort (strata_control/qwen4_family.py EFFORTS; the test keeps them the same): `--effort off|low|high|xhigh`; `--thinking on|off` is the alias (on = high)
 EFFORT_MODES = ("off", "low", "high", "xhigh")
-#: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop on|off`, off unless asked
-LOOP_MODES = ("on", "off")
+#: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop off|on|2|3` (on = 2), off unless asked
+LOOP_MODES = ("on", "off", "2", "3")
 QWEN4_FAMILY = "qwen4-35b-a3b"
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
@@ -396,7 +396,7 @@ def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: 
         out.append(Notice("warn", f"Qwen4-35B-A3B answers one request at a time here, so --parallel {n} is not used.",
                           "Other requests wait their turn."))
         return out
-    if str(s.loop or "").lower() == "on":
+    if qwen4_family.loop_passes_of(s.loop) >= 2:
         out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
         return out
     if n > qwen4_family.PARALLEL_MAX:
@@ -521,13 +521,24 @@ def check_ling32(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | No
     return out
 
 
+def loop_passes(s: LaunchSettings) -> int:
+    """The Loop passes requested by `s.loop`: 0 (off), 2 or 3."""
+    from strata_control import qwen4_family
+    return qwen4_family.loop_passes_of(getattr(s, "loop", None))
+
+
+def loop_on(s: LaunchSettings) -> bool:
+    """True when `s.loop` enables Loop (on / 2 / 3)."""
+    return loop_passes(s) >= 2
+
+
 def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, disk_free_gb: float | None = None, unified: bool = False, vendor: str | None = None,
                 cards=None) -> list[Notice]:
     """Qwen4-35B-A3B: the build and PLE table this computer gets (strata_control/qwen4_fit.py: the one table), where they live, whether the card has an engine, and a plain line for a
     Qwen4-only flag (--ple) given to another model.  Never an error: recommend, never force."""
     out: list[Notice] = []
     if s.family != QWEN4_FAMILY:
-        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if s.loop == "on" else None)) if v]
+        chose4 = [n for n, v in (("--ple", s.ple), ("--effort", s.effort), ("--loop", s.loop if loop_on(s) else None)) if v]
         if chose4 and s.family:
             out.append(Notice("warn", f"{', '.join(chose4)} {'is' if len(chose4) == 1 else 'are'} for Qwen4-35B-A3B only and {'is' if len(chose4) == 1 else 'are'} not used with this model.", ""))
         return out
@@ -540,7 +551,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         build = s.model if s.model in qwen4_fit.BUILD_BYTES else None
         ple = str(s.ple).upper() if s.ple else None
         adv = qwen4_fit.advise(vram_gb, float(ram_gb or 0.0), unified=bool(unified), disk_free_gb=disk_free_gb, ctx=s.context, build=build,
-                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=s.loop == "on" and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be),
+                               ple=ple if ple in qwen4_fit.PLE_BYTES else None, vision=s.vision not in ("off", "no"), mtp=s.mtp != "off", loop=loop_on(s) and qwen4_family.loop_ready(build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be),
                                kv=qwen4_family.kv_word(s.kv, build or qwen4_fit.recommend(vram_gb, float(ram_gb or 0.0), unified=bool(unified))["build"], be)[0], kv_auto=not s.kv, backend=be)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
@@ -561,7 +572,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
         _, kv_note = qwen4_family.kv_word(s.kv, adv.get("build"), backend)
         if kv_note:
             out.append(Notice("warn", kv_note, ""))
-    if s.loop == "on":
+    if loop_on(s):
         from strata_control import qwen4_family
         if s.custom_id or s.model_path and qwen4_family.build_of_file(s.model_path) is None and qwen4_family.build_of_gguf_file(s.model_path) is None:
             out.append(Notice("warn", "--loop is for Strata's own Qwen4-35B-A3B builds only and is not used with other files.", ""))
@@ -598,7 +609,7 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
                 out.append(Notice("warn", f"{row['words']}.", "It may not start on this card."))
     if s.ple:
         out.append(Notice("warn", f"--ple is not used with {title}: its PLE table is in the second file.", ""))
-    if s.loop == "on":
+    if loop_on(s):
         gbe = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(str(vendor or "").lower()) or "cuda"
         if qwen4_family.loop_ready(build, gbe):
             out.append(Notice("warn", qwen4_family.LOOP_HELP, "Take --loop on away (or --loop off) for the normal speed."))

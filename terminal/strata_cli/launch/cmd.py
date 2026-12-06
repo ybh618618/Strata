@@ -167,8 +167,8 @@ def add_parsers(sp: argparse._SubParsersAction) -> list[argparse.ArgumentParser]
     g.add_argument("--effort", type=_effort, metavar="off|low|high|xhigh",
                    help="Qwen4-35B-A3B only: how hard it thinks before it answers. high is the default; low and xhigh think less and more, all show the thinking as reasoning_content; off answers at once. "
                         "--thinking on means high, --thinking off means off. A request can still ask for another level (reasoning_effort)")
-    g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="on|off",
-                   help="Qwen4-35B-A3B only, Strata's own builds: Loop (2 steps). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
+    g.add_argument("--loop", type=_choice("a Loop setting", S.LOOP_MODES), metavar="off|on|2|3",
+                   help="Qwen4-35B-A3B only: Loop (2 or 3 steps; on = 2). " + qwen4_family.LOOP_WORDS.replace("%", "%%"))
     g.add_argument("--ple", type=_choice("a PLE table", S.PLE_MODES), metavar="q4|q8",
                    help="Qwen4-35B-A3B only: the PLE n-gram table the model reads beside its weights. q4 (11.5 GB) is the default; q8 (21.8 GB) is more exact and is chosen by itself "
                         "when the RAM holds it. The build (Compact, Balanced, Ultra) is the model name: --model Balanced")
@@ -1136,6 +1136,8 @@ def run_launch(a: argparse.Namespace) -> int:
                     _say(f"  model     {m.get('title') or f'{s.family} {s.model}'}{size}")
                 _say(f"  context   {S.context_label(s.context)}    pictures {PICTURE_WORDS.get(s.vision or 'off', s.vision)}    parallel {_parallel_word(plan, s)}")
                 _say(f"  download  {(plan.get('download') or {}).get('text', '')}")
+                if s.family == S.QWEN4_FAMILY and S.loop_on(s):
+                    _say(f"  loop      on ({S.loop_passes(s)} steps)")
                 if plan.get("drafting"):
                     _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
                 tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune
@@ -1164,6 +1166,17 @@ def run_launch(a: argparse.Namespace) -> int:
         if fw and not machine:
             _say(f"[!] {fw}")
         if plain_questions:
+            if s.family == S.QWEN4_FAMILY and s.loop is None and qwen4_family.loop_ready(s.model or qwen4_family.DEFAULT_BUILD, runner.loop_backend()):
+                _say("Loop (recurrent-depth passes for Qwen4-35B-A3B):")
+                _say("  1) Off (default)")
+                _say("  2) On (2 steps)")
+                _say("  3) On (3 steps)")
+                try:
+                    loop_ans = input("Loop [1/2/3, default 1]: ").strip().lower()
+                except EOFError:
+                    return fail("There is nobody to answer. Name what to start: --preset NAME, or --model NAME (strata launch --help has examples).", 2)
+                s.loop = {"2": "on", "on": "on", "3": "3"}.get(loop_ans, "off")
+                runner.s = s
             try:
                 answer = input("Start it now? Models can be tens of GB to download. [Y/n] ").strip().lower()
             except EOFError:

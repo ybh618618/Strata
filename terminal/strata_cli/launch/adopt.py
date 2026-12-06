@@ -168,8 +168,9 @@ def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, k
         problems.append(f"the PLE table ({qwen4_family.PLE_FILES['Q4']}) is not beside the model in {folder}")
     if problems:
         return None, problems
-    loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, paths["gguf"], places) if loop == "on" and qwen4_family.loop_ready(build, "metal") else None
-    cfg = {"exe": qwen4_family.exe_reference(build, backend), "args": qwen4_family.metal_engine_args(paths, ple_path, context, False, loop_path, build), "cwd": str(src), "tokenizer": str(tokenizer),
+    loop_passes = qwen4_family.loop_passes_of(loop)
+    loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, paths["gguf"], places) if loop_passes >= 2 and qwen4_family.loop_ready(build, "metal") else None
+    cfg = {"exe": qwen4_family.exe_reference(build, backend), "args": qwen4_family.metal_engine_args(paths, ple_path, context, False, loop_path, build, loop_passes=loop_passes), "cwd": str(src), "tokenizer": str(tokenizer),
            "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "backend": "metal",
            "env": dict(qwen4_family.METAL_ENV), qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
     if (paths["mtp_rt"] / "dense.bin").is_file() or paths["mtp_gguf"].is_file():                 # the drafter (Auto / On / Off decide at the start; serve adds --mtp <rt>)
@@ -178,6 +179,7 @@ def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, k
         cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = int(qwen4_family.METAL_SPEC_ARGS[1])
     if loop_path is not None:
         cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+        cfg[qwen4_family.LOOP_PASSES_CONFIG_KEY] = loop_passes
         cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
     return cfg, []
 
@@ -350,9 +352,11 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
-        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, trunk, places) if loop == "on" and qwen4_family.loop_ready(model, backend) else None
+        loop_passes = qwen4_family.loop_passes_of(loop)
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, trunk, places) if loop_passes >= 2 and qwen4_family.loop_ready(model, backend) else None
         if loop_path is not None:
             cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+            cfg[qwen4_family.LOOP_PASSES_CONFIG_KEY] = loop_passes
             cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
         if backend:
             cfg["backend"] = backend
@@ -383,19 +387,26 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if problems:
             return None, problems
         vision_path = qwen4_family.find_file(qwen4_family.VISION_FILE, native, places)
-        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, native, places) if loop == "on" and qwen4_family.loop_ready(build, backend) else None          # Loop is off unless asked: its file is only looked for when it is on
-        if loop == "on" and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
+        loop_passes = qwen4_family.loop_passes_of(loop)
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, native, places) if loop_passes >= 2 and qwen4_family.loop_ready(build, backend) else None          # Loop is off unless asked: its file is only looked for when it is on
+        if loop_passes >= 2 and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
             notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
         args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context, kv=kv, backend=backend)             # the sidecar and the Loop file are config keys (serve makes their flags at the start)
         cfg = {"exe": qwen4_family.exe_reference(build), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
+        if vision_path is not None and qwen4_family.vision_ready(build, backend):
+            mmproj = qwen4_family.find_vision_mmproj(native, places) or qwen4_family.ensure_vision_mmproj(vision_path, root=src)
+            reader = qwen4_family.find_vision_reader()
+            if mmproj is not None and reader is not None:
+                cfg["vision"] = qwen4_family.strata_vision_section(reader, mmproj, native, gpu=True)
         mtp_path = qwen4_family.find_mtp(native, places) if qwen4_family.mtp_ready(build) else None      # (a .strata build: the engine takes no MTP yet, so no key)
         if mtp_path is not None:                             # the sidecar is a config key (serve makes the engine flags from it at the start, so Auto / On / Off decide)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
         if loop_path is not None:
             cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+            cfg[qwen4_family.LOOP_PASSES_CONFIG_KEY] = loop_passes
             cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
         if backend:
             cfg["backend"] = backend

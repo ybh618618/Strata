@@ -138,6 +138,9 @@ struct GenReq {
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     int pen_last_n = 64, pen_from = -1;
     bool has_image = false;
+    bool is_geni = false;
+    std::string emb_path;      // GENI <max_new> [k=v ...] <emb_path> <ids>
+    std::vector<uint64_t> img_keys;  // optional img_keys=<hex>,<hex>,...
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
@@ -154,8 +157,12 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         if (j > i) w.push_back(line.substr(i, j - i));
         i = j;
     }
-    if (w.size() < 3 || w[0] != "GEN") {
-        err = "expected: GEN <max_new> [key=value ...] <ids>";
+    if (w.size() >= 4 && w[0] == "GENI") {
+        r.is_geni = true;
+    } else if (w.size() >= 3 && w[0] == "GEN") {
+        r.is_geni = false;
+    } else {
+        err = "expected: GEN <max_new> [key=value ...] <ids> or GENI <max_new> [key=value ...] <file> <ids>";
         return false;
     }
     char* e = nullptr;
@@ -165,15 +172,42 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         return false;
     }
     r.max_new = static_cast<int>(mn);
-    for (size_t k = 2; k + 1 < w.size(); ++k) {
-        const size_t eq = w[k].find('=');
-        if (eq == std::string::npos) {
+    auto is_opt_key = [](const std::string& tok, size_t& eq) -> bool {
+        eq = tok.find('=');
+        if (eq == std::string::npos || eq == 0) return false;
+        for (size_t c = 0; c < eq; ++c) {
+            const char ch = tok[c];
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+            if (!ok) return false;
+        }
+        return true;
+    };
+    size_t k = 2;
+    const size_t opt_end = w.size() - 1;
+    for (; k < opt_end; ++k) {
+        size_t eq = std::string::npos;
+        if (!is_opt_key(w[k], eq)) {
+            if (r.is_geni) break;
             err = "bad key " + w[k];
             return false;
         }
+        if (r.is_geni && k + 1 == opt_end && r.emb_path.empty()) break;
         const std::string key = w[k].substr(0, eq), val = w[k].substr(eq + 1);
         const double d = std::atof(val.c_str());
         if (key == "image") r.has_image = true;
+        else if (key == "emb") { r.emb_path = val; r.is_geni = true; }
+        else if (key == "img_keys") {
+            r.img_keys.clear();
+            const char* q = val.c_str();
+            while (*q) {
+                char* qe = nullptr;
+                const unsigned long long x = std::strtoull(q, &qe, 16);
+                if (qe == q) { r.img_keys.clear(); break; }
+                r.img_keys.push_back(static_cast<uint64_t>(x));
+                q = *qe == ',' ? qe + 1 : qe;
+                if (*qe != ',' && *qe != '\0') { r.img_keys.clear(); break; }
+            }
+        }
         else if (key == "temperature") r.temperature = static_cast<float>(d);
         else if (key == "top_p") r.top_p = static_cast<float>(d);
         else if (key == "top_k") { const int tk = static_cast<int>(d); r.top_k = (tk <= 0 || tk > 64) ? 64 : tk; }
@@ -191,6 +225,20 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
             err = "unsupported key " + key;
             return false;
         }
+    }
+    if (r.is_geni && r.emb_path.empty()) {
+        if (k >= opt_end) {
+            err = "expected: GENI <max_new> [key=value ...] <file> <ids>";
+            return false;
+        }
+        r.emb_path = w[k];
+        for (size_t j = k + 1; j < opt_end; ++j) {
+            r.emb_path.push_back(' ');
+            r.emb_path += w[j];
+        }
+    } else if (r.is_geni && k < opt_end) {
+        err = "bad key " + w[k];
+        return false;
     }
     const std::string& ids = w.back();
     size_t p = 0;
@@ -275,7 +323,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=%d%s%s",
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=1 loop=%d%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
@@ -285,6 +333,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::string line, err;
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
+    std::vector<ImgTag> res_imgs;  // resident image tags for prefix reuse
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
@@ -313,6 +362,14 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool bad_id = false;
         for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
         if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
+        VisionPrompt vp;
+        if (q.is_geni) {
+            std::string verr;
+            if (!load_vision_prompt(q.emb_path, q.ids, E.hidden_dim(), E.mrope_cells(), q.img_keys, vp, verr)) {
+                proto("ERR %s", verr.c_str());
+                continue;
+            }
+        }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
@@ -324,13 +381,21 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             const int m = std::min<int>(static_cast<int>(tok.size()), T0);
             while (common < m && tok[common] == q.ids[common]) ++common;
         }
+        common = vision_prefix_common(common, res_imgs, vp.imgs);
         int start = 0;
         if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt
         if (start > 0 && bypass != res_bypass) start = 0;
         if (start == 0) {
             E.reset();
             fed = 0;
+            res_imgs.clear();
         }
+        if (q.is_geni) {
+            if (!E.set_mrope_table(vp.mrope.data(), E.mrope_cells(), err)) { proto("ERR mrope: %s", err.c_str()); return 1; }
+        } else {
+            if (!E.reset_mrope_table(err)) { proto("ERR mrope: %s", err.c_str()); return 1; }
+        }
+        res_imgs = vp.imgs;
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
@@ -342,17 +407,20 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
+        if (q.is_geni) E.set_vision_embeds(&vp);
         while (done < T0) {
             const int n = std::min(cfg.chunk, T0 - done);
             const bool last = done + n >= T0;
             if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
+                E.set_vision_embeds(nullptr);
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
             if (spec) {
                 if (last) { last_off = done; last_n = n; }
                 else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) {
+                    E.set_vision_embeds(nullptr);
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
@@ -363,6 +431,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
         }
+        E.set_vision_embeds(nullptr);
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
@@ -422,7 +491,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::string(finish) == "nonfinite") { tok.clear(); res_imgs.clear(); fed = 0; E.reset(); E.reset_mrope_table(err); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, spec_accepted, spec_offered, start);

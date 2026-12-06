@@ -37,7 +37,7 @@ STEPS = (("model", "Model"), ("cards", "Cards"), ("folder", "Folder"), ("context
 
 
 CUSTOM_BADGE = custom.BADGE
-STEP_LABELS = {**dict(STEPS), "drafting": "Drafting"}
+STEP_LABELS = {**dict(STEPS), "drafting": "Drafting", "loop": "Loop"}
 
 
 def middle_shorten(text: str, width: int, dots: str = "…") -> str:
@@ -115,6 +115,8 @@ def flow_for(ctx, family: str | None = None) -> list[str]:
         ids.remove("cards")
     if drafting_choice_available(ctx, family):
         ids.insert(ids.index("pictures") + 1, "drafting")
+    if fam == S.QWEN4_FAMILY:
+        ids.insert(ids.index("pictures") + 1, "loop")
     return ids
 
 
@@ -1281,6 +1283,50 @@ class PicturesScreen(Base):
         self.ctx.settings.vision = key
 
 
+# ------------------------------------------------------------------------------------------------ loop
+
+class LoopScreen(Base):
+    step_id = "loop"
+    help_text = ("Loop runs the model's recurrent-depth adapter (2 or 3 passes per token). "
+                 "It is slower than single-pass decode, but produces higher quality with less thinking.")
+
+    CHOICES = (("off", "Off (default)"), ("on", "On (2 steps)"), ("3", "On (3 steps)"))
+
+    def body(self) -> ComposeResult:
+        yield Static(Text("Use Loop recurrent-depth passes?", style=f"bold {ACCENT}"), markup=False)
+        yield Menu(id="menu")
+
+    def on_mount(self) -> None:
+        from strata_control import qwen4_family
+        s = self.ctx.settings
+        vendor = str(getattr(self.ctx.computer, "engine_vendor", "") or "").lower()
+        backend = {"amd": "hip", "apple": "metal", "intel": "sycl"}.get(vendor, "cuda")
+        build = s.model if s.model in qwen4_family.ALL_BUILDS else qwen4_family.DEFAULT_BUILD
+        self.supported = qwen4_family.loop_ready(build, backend)
+        items = [Item(["Off (default)", Cell("normal speed", MUTE)], key="off")]
+        if self.supported:
+            items.append(Item(["On (2 steps)", Cell("thinks each word twice (+147 MB)", MUTE)], key="on"))
+            items.append(Item(["On (3 steps)", Cell("thinks each word three times (+147 MB)", MUTE)], key="3"))
+        else:
+            items.append(Item([Cell("On (2 steps): coming soon", MUTE)], key="on", enabled=False))
+            items.append(Item([Cell("On (3 steps): coming soon", MUTE)], key="3", enabled=False))
+        passes = S.loop_passes(s)
+        sel = 2 if (self.supported and passes == 3) else 1 if (self.supported and passes == 2) else 0
+        self.query_one(Menu).columns = [("", 22), ("", 0)]
+        self.query_one(Menu).set_items(items, sel)
+        self.paint()
+
+    def explain(self) -> Text:
+        from strata_control import qwen4_family
+        if not getattr(self, "supported", True):
+            return Text(qwen4_family.LOOP_COMING_NOTE, style=WARN)
+        return Text(qwen4_family.LOOP_WORDS + " Choose 3 steps for maximum quality at a further speed cost.", style=MUTE)
+
+    def commit(self) -> None:
+        key = self.menu().current.key
+        self.ctx.settings.loop = key if getattr(self, "supported", True) else "off"
+
+
 # ------------------------------------------------------------------------------------------------ drafting
 
 def drafting_launch_word(ctx) -> str | None:
@@ -2038,6 +2084,7 @@ class SaveScreen(Base):
                  *([("Cards", cards)] if cards else []),                       # T8: Main / Helper / Off of each card
                  ("Context", S.context_label(s.context) + ctx_kv),
                  ("Pictures", "on" if s.vision not in ("off", "no") else "off"),
+                 *([("Loop", f"on ({S.loop_passes(s)} steps)" if S.loop_on(s) else "off")] if s.family == S.QWEN4_FAMILY else []),
                  *([("Drafting", "off" if s.drafting == "off" else "DFly2 (built-in)")] if is_hy4 else
                    [("Drafting", "off" if s.drafting == "off" else "DFlash 2")] if is_inkling else
                    [("Drafting", dict(DraftingScreen.CHOICES).get(s.drafting or ("off" if modelstate.layer_off_without_choice(self.ctx.base_config()) else "auto"), "Auto (recommended)"))] if drafting_choice_available(self.ctx) else []),

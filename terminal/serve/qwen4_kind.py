@@ -19,7 +19,7 @@ from pathlib import Path
 ARCH = "qwen4exp_q4_lite"
 REFERENCE = "component:strata-q4-lite"
 #: run config keys this module turns into flags: removed from the config the generic start sees
-CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop")
+CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop", "qwen4_loop_passes")
 SPLIT_MARK = "_qwen4_split"           # set on the copy the generic path gets, so it is not unpacked twice
 _PROBES: dict = {}
 
@@ -123,6 +123,12 @@ def has_vision_block(cfg: dict) -> bool:
     return isinstance(section, dict) and bool(section.get("exe")) and bool(section.get("mmproj"))
 
 
+def _loop_passes(cfg: dict) -> int:
+    from strata_control import qwen4_family
+    p = qwen4_family.loop_passes_of((cfg or {}).get(qwen4_family.LOOP_PASSES_CONFIG_KEY))
+    return p if p in qwen4_family.LOOP_PASSES_CHOICES else qwen4_family.LOOP_STEPS
+
+
 def split_config(cfg: dict) -> dict:
     """The config the generic (Flash-Next) engine_args sees: without this module's keys, marked so it is not unpacked again."""
     inner = {k: v for k, v in cfg.items() if k not in CONFIG_KEYS}
@@ -155,6 +161,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     if announce:
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
+        if has_vision_block(cfg) and mmproj_gone(cfg):
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
     if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
         mtp = None
@@ -202,7 +210,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
     args = _without(args, (qwen4_family.ENGINE_LOOP_DIRECT_FLAG,))       # no engine takes --loop-direct-t1 (an older setup wrote it into the arguments): it is the server's own option (loop_direct_default)
     if loop and Path(str(loop)).is_file():                               # (setup also writes the flags into the arguments: then they are there already, once; a flag the person wrote is kept)
-        add = qwen4_family.loop_engine_args(loop, build, be)
+        steps = _loop_passes(cfg)
+        add = qwen4_family.loop_engine_args(loop, build, be, passes=steps)
         pairs, i = [], 0
         while i < len(add):                                              # [flag, value] pairs
             pairs.append(add[i:i + 2])
@@ -210,6 +219,10 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         for pair in pairs:
             if pair[0] not in args:
                 args += pair
+            elif pair[0] == qwen4_family.ENGINE_LOOP_STEPS_FLAG and cfg.get(qwen4_family.LOOP_PASSES_CONFIG_KEY) is not None:
+                idx = args.index(pair[0])
+                if idx + 1 < len(args):
+                    args[idx + 1] = str(steps)
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     return args
@@ -274,11 +287,20 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if not qwen4_family.loop_ready(build, cfg.get("backend")):
         out = _without(out, qwen4_family.ALL_LOOP_FLAGS)                # Loop is "coming" for this build and card: the flags never reach the engine
     else:
-        loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)                    # Loop ready here: the config's key (setup, `strata launch --loop on`) becomes the engine's two flags, once
-        if loop and Path(str(loop)).is_file() and qwen4_family.ENGINE_FILE_FLAGS["loop"] not in out:
-            out = _without(out, qwen4_family.ALL_LOOP_FLAGS) + qwen4_family.loop_engine_args(loop, build)
-            if announce:
-                print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
+        loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)                    # Loop ready here: the config's key (setup, `strata launch --loop on|2|3`) becomes the engine's two flags, once
+        if loop and Path(str(loop)).is_file():
+            steps = _loop_passes(cfg)
+            if qwen4_family.ENGINE_FILE_FLAGS["loop"] not in out:
+                out = _without(out, qwen4_family.ALL_LOOP_FLAGS) + qwen4_family.loop_engine_args(loop, build, passes=steps)
+                if announce:
+                    print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
+            elif cfg.get(qwen4_family.LOOP_PASSES_CONFIG_KEY) is not None and qwen4_family.ENGINE_LOOP_STEPS_FLAG not in (mine or []):
+                if qwen4_family.ENGINE_LOOP_STEPS_FLAG in out:
+                    idx = out.index(qwen4_family.ENGINE_LOOP_STEPS_FLAG)
+                    if idx + 1 < len(out):
+                        out[idx + 1] = str(steps)
+                else:
+                    out += [qwen4_family.ENGINE_LOOP_STEPS_FLAG, str(steps)]
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     loop_on = qwen4_family.loop_drops_mtp(build, cfg.get("backend"), loop_file and Path(str(loop_file)).is_file() and loop_file)
     if loop_on and ("--mtp" in out or cfg.get(qwen4_family.MTP_CONFIG_KEY)):      # Loop on: the standalone host turns the draft layer off itself, so the start does not send both

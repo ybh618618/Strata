@@ -166,7 +166,9 @@ LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
 #: default; optional and small: the file is fetched and handed to the engine ONLY when Loop is on.  Shown only for Qwen4 with Strata's own quant.  CLI: `--loop on|off`, run config key `qwen4_loop`.
 DEFAULT_LOOP = False
 LOOP_STEPS = 2
+LOOP_PASSES_CHOICES = (2, 3)
 LOOP_CONFIG_KEY = "qwen4_loop"          # the run config's path of the Loop file when Loop is on (absent = off)
+LOOP_PASSES_CONFIG_KEY = "qwen4_loop_passes"   # the run config's number of Loop passes (2 or 3; absent with qwen4_loop = 2)
 LOOP_WORDS = "Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking."      # the one sentence of the Loop info popover in the app
 #: the Loop file's format is strata_dual_coda_loop_v1 with bypass_effort_off = true: when Effort is Off the engine bypasses the loop, so the option has no effect there (Q4-LOOP sends the flags)
 LOOP_BYPASS_EFFORT_OFF = True
@@ -212,16 +214,31 @@ def loop_coda(build) -> str:
     return "compact" if str(build or "") == "Compact" else "universal"
 
 
-def loop_engine_args(path, build=None, backend=None) -> list[str]:
-    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2 --loop-coda universal|compact`.  NEVER `--loop-direct-t1`: no engine takes it (the `strata`
+def loop_passes_of(value) -> int:
+    """Normalise a Loop choice (off | on | 2 | 3, bool, int) to the number of passes: 0 (off), 2 or 3."""
+    if isinstance(value, bool):
+        return LOOP_STEPS if value else 0
+    if isinstance(value, int):
+        return value if value in LOOP_PASSES_CHOICES else (LOOP_STEPS if value > 1 else 0)
+    w = str(value or "").strip().lower()
+    if w in ("on", "true", "yes", "2"):
+        return 2
+    if w == "3":
+        return 3
+    return 0
+
+
+def loop_engine_args(path, build=None, backend=None, passes: int | None = None) -> list[str]:
+    """The engine's arguments with Loop ON (Q4-LOOP's real flags): `--loop-adapter <Loop file> --loop-passes 2|3 --loop-coda universal|compact`.  NEVER `--loop-direct-t1`: no engine takes it (the `strata`
     engine exits 2 on it, the standalone host skips it); it is the Python server's own option, which serve/qwen4_kind.loop_direct_default turns on from the config's Loop key (the server then sends
     loop_passes=1 for requests with thinking disabled; the Loop file has bypass_effort_off = true).  Loop OFF passes nothing at all.  The engine clamps the lookup window itself."""
     if not path:
         return []
+    steps = passes if passes in LOOP_PASSES_CHOICES else LOOP_STEPS
     if loop_source(build) == "strata" and str(backend or "").strip().lower() != "metal":   # a .strata tier on a Mac runs `strata` (qwen4exp): the GGUF spelling below, with the tier's coda (compact only for Compact)
-        # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2); never --loop-coda (auto: compact on the
-        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS)]      # Compact tier, universal otherwise: the engine decides)
-    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(LOOP_STEPS), ENGINE_LOOP_CODA_FLAG, loop_coda(build)]
+        # the standalone strata-q4-lite engine (cuda / hip): the SAME names as the GGUF engine (--loop-adapter F --loop-passes 2|3); never --loop-coda (auto: compact on the
+        return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(steps)]      # Compact tier, universal otherwise: the engine decides)
+    return [ENGINE_FILE_FLAGS["loop"], str(path), ENGINE_LOOP_STEPS_FLAG, str(steps), ENGINE_LOOP_CODA_FLAG, loop_coda(build)]
 
 
 # ---- parallel requests on the .strata builds (strata-q4-lite --parallel N; Q4-CORE's continuous batching, branch f-0226-q4-par): READY-TO-FILL, nothing is passed until the engine head is merged ----
@@ -436,7 +453,7 @@ ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GG
 STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": ENGINE_FILE_FLAGS["loop"], "loop_passes": ENGINE_LOOP_STEPS_FLAG, "parallel": "--parallel"}
 #: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
 #: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
-STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": False, "loop": True, "serve": True, "parallel": False}
+STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": True, "loop": True, "serve": True, "parallel": False}
 #: what a .strata tier takes on a Mac (Metal): converted at install and run on `strata` (qwen4exp), so the draft layer (`--mtp <rt> --spec 2`) and pictures (Vision.strata converted to the mmproj, the Metal
 #: tower) work today; Loop is coming (LOOP_READY).  ONE table, mirrored in app/host/server/qwen4.mjs and src/lib/qwen4.ts (the host test parses this dict and pins the three).
 STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
@@ -621,7 +638,9 @@ GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the s
 #:                            existing picture reader takes it: the config's "vision" section {exe: strata-vision, mmproj, model: D/<Tier>.gguf, gpu: true} and a bare --vision in the engine args)
 METAL_TOOLS = {"to_gguf": "tools/qwen4_strata_to_gguf.py", "mtp_to_gguf": "tools/qwen4_mtp_strata_to_gguf.py", "pack_fix": "tools/qwen4_strata_pack_fix.py", "iq_pack": "tools/iq_pack.py",
                "vision_to_gguf": "tools/qwen4_vision_strata_to_gguf.py"}
-METAL_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
+VISION_MMPROJ = "mmproj-Qwen4-35B-A3B-Vision.gguf"
+VISION_TOOL = "tools/qwen4_vision_strata_to_gguf.py"
+METAL_VISION_GGUF = VISION_MMPROJ
 METAL_SUBDIR = "metal"                                       # <models>/qwen4-35b-a3b/metal/<tier>/
 METAL_MTP_GGUF = "mtp-q2_0.gguf"
 METAL_PROFILE_FILE = "profile.bin"
@@ -642,14 +661,14 @@ def metal_paths(models_folder, build: str) -> dict:
             "mtp_rt": d / "mtp" / "rt", "hf": d / "hf", "vision_dir": d / "vision", "mmproj": d / "vision" / METAL_VISION_GGUF}
 
 
-def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False, loop=None, build=None) -> list[str]:
+def metal_engine_args(paths: dict, ple, ctx=None, vision: bool = False, loop=None, build=None, loop_passes: int | None = None) -> list[str]:
     """The engine's arguments of a .strata tier on a Mac: the converted GGUF as trunk and dense half, the pack, the PLE table, the neutral profile, `--spec 2`.  The MTP runtime is NOT here: it is the run
     config's `qwen4_mtp` key (serve adds `--mtp <rt>` at the start, so Auto / On / Off decide).  NEVER a `--kv`: the Metal window keeps the K/V cache in int8 only and ignores the flag (Q4-METAL).
     `vision`: the bare `--vision` (the picture reader itself is the config's "vision" section, metal_vision_section), like the GGUF build and Flash-Next."""
     out = ["--pack", str(paths["pack"]), "--native", str(paths["gguf"]), "--native-dense-gguf", str(paths["gguf"]), "--ple-gguf", str(ple), "--expert-profile", str(paths["profile"]), *METAL_RUN_ARGS,
            *METAL_SPEC_ARGS]
-    if loop:                                                  # Loop (2 steps): `--loop-adapter F --loop-passes 2 --loop-coda compact|universal`; MTP stays on with it on Metal
-        out += loop_engine_args(loop, build, "metal")
+    if loop:                                                  # Loop (2 or 3 steps): `--loop-adapter F --loop-passes N --loop-coda compact|universal`; MTP stays on with it on Metal
+        out += loop_engine_args(loop, build, "metal", passes=loop_passes)
     if vision:
         out += ["--vision"]
     if ctx:
@@ -661,6 +680,81 @@ def metal_vision_section(reader, paths: dict, max_tokens: int) -> dict:
     """The run config's "vision" section of a Mac tier: the picture reader program `strata-vision` of the engine package, the mmproj converted from Vision.strata, the converted model (opened vocab-only)
     and the Metal tower on (`gpu`: true is the Mac build's default)."""
     return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": True, "max_tokens": int(max_tokens)}
+
+
+def vision_mmproj_path(vision_strata: str | os.PathLike) -> Path:
+    """The converted mmproj GGUF placed beside `Qwen4-35B-A3B-Vision.strata` in the Qwen4 model folder."""
+    return Path(vision_strata).parent / VISION_MMPROJ
+
+
+def find_vision_mmproj(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
+    """An existing converted `mmproj-Qwen4-35B-A3B-Vision.gguf` next to the model or in `extra_dirs`."""
+    dirs = ([Path(model).parent] if model else []) + [Path(d) for d in extra_dirs]
+    for d in dirs:
+        p = d / VISION_MMPROJ
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def find_vision_reader(components=None) -> Path | None:
+    """The installed `strata-vision` executable for Qwen4 (from the `strata-q4-lite` component, or `strata-engine` as fallback). Never raises."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if have:
+            cand = ec.program_path(have[-1].exe, "strata-vision")
+            if cand.is_file():
+                return cand
+        base = ec.find_installed("strata-engine", components)
+        if base is not None:
+            cand = ec.program_path(base.exe, "strata-vision")
+            if cand.is_file():
+                return cand
+    except Exception:                                        # noqa: BLE001
+        return None
+    return None
+
+
+def strata_vision_section(reader, mmproj, model=None, *, gpu: bool = True, max_tokens: int = 1024, threads: int | None = None) -> dict:
+    """The run config's "vision" section for a .strata build on CUDA/Linux/Windows: `strata-vision` + mmproj converted from Vision.strata."""
+    out: dict = {"exe": str(reader), "mmproj": str(mmproj), "gpu": bool(gpu), "max_tokens": int(max_tokens)}
+    if model:
+        out["model"] = str(model)
+    if threads and not gpu:
+        out["threads"] = int(threads)
+    return out
+
+
+def ensure_vision_mmproj(vision_strata: str | os.PathLike, out: str | os.PathLike | None = None, *, root: str | os.PathLike | None = None) -> Path | None:
+    """Convert `Qwen4-35B-A3B-Vision.strata` once into `mmproj-Qwen4-35B-A3B-Vision.gguf` using `tools/qwen4_vision_strata_to_gguf.py`.
+    Skips conversion if the output already exists and is at least as new as `vision_strata`. Returns the output Path on success, None on failure."""
+    import subprocess
+    import sys
+    src = Path(vision_strata)
+    if not src.is_file():
+        return None
+    dst = Path(out) if out is not None else vision_mmproj_path(src)
+    try:
+        if dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_mtime >= src.stat().st_mtime:
+            return dst
+    except OSError:
+        pass
+    base = Path(root) if root is not None else Path(__file__).resolve().parents[1]
+    tool = base / VISION_TOOL
+    if not tool.is_file():
+        return None
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        done = subprocess.run([sys.executable, str(tool), "--strata", str(src), "--out", str(dst)], capture_output=True, text=True)
+        if done.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+            return dst
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def build_hf_dir(found: dict, hf) -> Path:
@@ -886,7 +980,7 @@ def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "
     return ["--kv-resident", str(int(n))] if n else []
 
 
-def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None) -> list[str]:
+def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, vision=None, loop=None, loop_passes: int | None = None, ctx=None, kv=None, spec_k=None, vram_gb=None, ram_gb=None, unified: bool = False, backend=None) -> list[str]:
     """The engine's arguments of the GGUF build: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4 when the sidecar is on,
     and --kv-resident N (the elastic KV) when the card and the RAM are given and the context is 64K or more (kv_resident_args).  `--kv` is left out on a Mac (`backend` "metal": the Metal engine stores int8 only and ignores the flag)."""
     out = (["--pack", str(pack)] if pack else []) + ["--native", str(trunk), "--native-dense-gguf", str(trunk), "--ple-gguf", str(ple_shard)]
@@ -895,7 +989,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     out += GGUF_RUN_ARGS
     if kv_flag_wanted(backend):
         out += ["--kv", kv if kv_ready(GGUF_BUILD, kv) else kv_default(GGUF_BUILD)]          # the K/V format (default int8: same quality as fp16, faster prompt reading); a format not ready (fp8 for now) becomes the default
-    out += loop_engine_args(loop, GGUF_BUILD)             # the GGUF build's coda is universal
+    out += loop_engine_args(loop, GGUF_BUILD, passes=loop_passes)             # the GGUF build's coda is universal
     if vision:
         out += ["--vision"]                      # a bare flag: the picture reader is the run config's "vision" section (strata-vision with the mmproj), as for Flash-Next
     out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt and not loop_drops_mtp(GGUF_BUILD, backend, loop) else GGUF_PLAIN_SPEC)      # Loop on: no --mtp (loop_drops_mtp)
@@ -977,7 +1071,7 @@ def is_qwen4_model_path(path) -> bool:
 
 
 def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = None, mtp: str | os.PathLike | None = None, vision: str | os.PathLike | None = None,
-                loop: str | os.PathLike | None = None, ctx: int | None = None, device: int | None = None, kv: str | None = None, backend: str | None = None) -> list[str]:
+                loop: str | os.PathLike | None = None, loop_passes: int | None = None, ctx: int | None = None, device: int | None = None, kv: str | None = None, backend: str | None = None) -> list[str]:
     """The engine's arguments for a .strata build (Compact / Balanced / Ultra): `--model P --ple-gguf P --max-ctx N` (+ `--device N`), CORE-API.md section 0.  An optional flag the engine does not take
     yet is NOT written (it would exit 2): `loop`, `vision` and `mtp` count only when STRATA_BUILD_FLAG_READY says so.  The MTP sidecar is NOT put here by the launcher: like Ling's, it is kept in the
     run config's `qwen4_mtp` and turned into the engine's flags at the start (mtp_engine_args), so Auto / On / Off can decide."""
@@ -992,7 +1086,7 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
         out += [f["device"], str(int(device))]
     out += strata_kv_args(kv, build_of_file(model), backend)            # `--kv int8` (the engine's own default is fp16): only once the host takes the flag (KV_READY), else nothing
     if loop and ready["loop"]:
-        out += loop_engine_args(loop, build_of_file(model), backend)
+        out += loop_engine_args(loop, build_of_file(model), backend, passes=loop_passes)
     if vision and ready["vision"]:
         out += [f["vision"], str(vision)]
     if mtp and ready["mtp"]:

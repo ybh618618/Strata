@@ -28,7 +28,7 @@ env:
   BUILD_JOBS: "4"
   STRATA_KEEP_SYMBOLS: "0"
   STRATA_HEADLESS_CI: "1"
-  STRATA_CMAKE_EXTRA: "-DSTRATA_BUILD_HY4_FLASH=OFF -DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache"
+  STRATA_CMAKE_EXTRA: "-DSTRATA_BUILD_HY4_FLASH=OFF"
   CUDA_SUB_PACKAGES: '["crt", "cublas", "cublas_dev", "cudart", "nvcc", "nvptxcompiler", "nvvm", "nvjitlink", "nvfatbin"]'
 
 jobs:
@@ -87,6 +87,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
+      STRATA_USE_SCCACHE: "1"
       SCCACHE_GHA_ENABLED: "true"
       CMAKE_C_COMPILER_LAUNCHER: sccache
       CMAKE_CXX_COMPILER_LAUNCHER: sccache
@@ -173,6 +174,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 120
     env:
+      STRATA_USE_SCCACHE: "1"
       SCCACHE_GHA_ENABLED: "true"
       CMAKE_C_COMPILER_LAUNCHER: sccache
       CMAKE_CXX_COMPILER_LAUNCHER: sccache

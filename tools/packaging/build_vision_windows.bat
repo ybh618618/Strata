@@ -15,6 +15,7 @@ rem source is compiled and nothing is downloaded.
 rem
 rem Settings (all optional): VISION_BUILD_DIR  the build folder
 rem   VISION_ARCHS  override the architecture list (semicolons)      BUILD_JOBS  the number of compile jobs (default 4: the CUDA compiler uses RAM)
+rem   STRATA_USE_SCCACHE=1  enable sccache + CMP0141 Embedded debug info    STRATA_VISION_CMAKE_EXTRA  extra CMake configure arguments
 rem
 rem It copies strata-vision.exe into <stage folder> and writes vision_archs into <stage folder>\BUILD.json. Nothing is uploaded.
 setlocal EnableDelayedExpansion
@@ -51,10 +52,14 @@ for %%A in (%ARCHS:;= %) do (
   set "LAST=%%A"
   if defined REAL (set "REAL=!REAL!;%%A-real") else (set "REAL=%%A-real")
 )
+set "VISION_SCCACHE_CMAKE="
+if "%STRATA_USE_SCCACHE%"=="1" (
+  set "VISION_SCCACHE_CMAKE=-DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache"
+)
 cmake -G Ninja -S "%SRC%\terminal\tools\vision" -B "%VISION_BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release %STRATA_SYM_CMAKE% ^
   -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON ^
   "-DCMAKE_CUDA_ARCHITECTURES=!REAL!;!LAST!-virtual" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl ^
-  "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%/bin/nvcc.exe" "-DCUDAToolkit_ROOT=%CUDA_PATH%" || exit /b 1
+  "-DCMAKE_CUDA_COMPILER=%CUDA_PATH%/bin/nvcc.exe" "-DCUDAToolkit_ROOT=%CUDA_PATH%" %VISION_SCCACHE_CMAKE% %STRATA_VISION_CMAKE_EXTRA% || exit /b 1
 cmake --build "%VISION_BUILD_DIR%" --target strata-vision -j %BUILD_JOBS% || exit /b 1
 copy /y "%VISION_BUILD_DIR%\bin\strata-vision.exe" "%STAGE%\strata-vision.exe" >nul || exit /b 1
 py -3 "%~dp0package_engine.py" --stamp-vision "%STAGE%" --vision-archs "%ARCHS%" || exit /b 1

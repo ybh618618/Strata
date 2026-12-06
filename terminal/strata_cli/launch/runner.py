@@ -529,7 +529,7 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int
         from strata_control import qwen4_family
         build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
         if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
-            return qwen4_family.parallel_for(build, vram_gb, s.context, str(s.loop or "").lower() == "on", backend="cuda")      # (ensure_profile drops it for a backend that is not on the standalone host)
+            return qwen4_family.parallel_for(build, vram_gb, s.context, qwen4_family.loop_passes_of(s.loop) >= 2, backend="cuda")      # (ensure_profile drops it for a backend that is not on the standalone host)
     if s.family == "inkling-2-mini":
         # Every slot reserves K/V for the whole context; slots whose fp16 K/V does not fit next to the experts spill it to host RAM and a long session
         # reads half of it over PCIe (Olares, 3 slots at 32K on 24 GB: decode 86 -> 44 tok/s after 30K tokens). The table's number, but no more
@@ -941,8 +941,10 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg[qwen4_family.MTP_CONFIG_KEY] = str(found)
         if mtp_word in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
             cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_word == "on" else "auto"
+        loop_passes = qwen4_family.loop_passes_of(s.loop)
         if s.loop == "off" or not qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
             cfg.pop(qwen4_family.LOOP_CONFIG_KEY, None)
+            cfg.pop(qwen4_family.LOOP_PASSES_CONFIG_KEY, None)
             if isinstance(cfg.get("args"), list):            # (setup also writes `--loop-adapter FILE --loop-passes N --loop-coda C --loop-direct-t1` into the arguments: off takes them all out)
                 cargs2 = [str(a) for a in cfg["args"]]
                 for lflag in qwen4_family.ALL_LOOP_FLAGS:
@@ -950,21 +952,44 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                         at = cargs2.index(lflag)
                         del cargs2[at:at + (2 if at + 1 < len(cargs2) and not cargs2[at + 1].startswith("--") else 1)]
                 cfg["args"] = cargs2
-        elif s.loop == "on" and not cfg.get(qwen4_family.LOOP_CONFIG_KEY):
-            found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
-            if found_loop is not None:
-                cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
+        elif loop_passes >= 2:
+            if not cfg.get(qwen4_family.LOOP_CONFIG_KEY):
+                found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
+                if found_loop is not None:
+                    cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
+            if cfg.get(qwen4_family.LOOP_CONFIG_KEY):
+                cfg[qwen4_family.LOOP_PASSES_CONFIG_KEY] = loop_passes
+                if isinstance(cfg.get("args"), list):
+                    cargs2 = [str(a) for a in cfg["args"]]
+                    if qwen4_family.ENGINE_LOOP_STEPS_FLAG in cargs2:
+                        at = cargs2.index(qwen4_family.ENGINE_LOOP_STEPS_FLAG)
+                        if at + 1 < len(cargs2):
+                            cargs2[at + 1] = str(loop_passes)
+                            cfg["args"] = cargs2
         if cfg.get(qwen4_family.LOOP_CONFIG_KEY) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):
             cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True       # the server's own option (thinking off: loop_passes=1), never an engine flag
         else:
             cfg.pop(qwen4_family.LOOP_DIRECT_CONFIG_KEY, None)
-        if isinstance(cfg.get("args"), list) and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend"))):         # pictures: off (or a .strata build, whose engine reads none yet) takes the Vision flag out of this start
-            cargs = [str(a) for a in cfg["args"]]
-            vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
-            while vflag in cargs:
-                at = cargs.index(vflag)
-                del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
-            cfg["args"] = cargs
+            cfg.pop(qwen4_family.LOOP_PASSES_CONFIG_KEY, None)
+        if s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend")):         # pictures: off (or a build whose engine reads none) takes the Vision flag and section out of this start
+            cfg.pop("vision", None)
+            if isinstance(cfg.get("args"), list):
+                cargs = [str(a) for a in cfg["args"]]
+                vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
+                while vflag in cargs:
+                    at = cargs.index(vflag)
+                    del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
+                cfg["args"] = cargs
+        elif qwen4_family.vision_ready(q4_build, cfg.get("backend")):
+            if isinstance(cfg.get("vision"), dict) and s.vision in ("gpu", "cpu"):
+                cfg["vision"] = {**cfg["vision"], "gpu": s.vision == "gpu"}
+            elif not cfg.get("vision") and qwen4_family.uses_standalone_host(q4_build, cfg.get("backend")):
+                m_arg = qwen4_family.model_arg(cfg.get("args"))
+                vis_strata = qwen4_family.find_vision(m_arg)
+                mmproj = qwen4_family.find_vision_mmproj(m_arg) or (qwen4_family.ensure_vision_mmproj(vis_strata) if vis_strata else None)
+                reader = qwen4_family.find_vision_reader()
+                if mmproj is not None and reader is not None:
+                    cfg["vision"] = qwen4_family.strata_vision_section(reader, mmproj, m_arg, gpu=(s.vision != "cpu"))
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
@@ -1549,7 +1574,7 @@ class Runner:
         self.resolved_vision()
         if s.vision in ("off", "no"):
             return "no"
-        if self.is_ling32():                                 # Ling-3.2-Air: `gpu` / `cpu` choose the picture encoder's device (the engine's --vision-device), `on` leaves it to the engine
+        if self.is_ling32() or self.is_qwen4():              # Ling-3.2-Air / Qwen4-35B-A3B: `gpu` / `cpu` choose the picture encoder's device, `on` uses default
             return "yes" if s.vision == "on" else s.vision
         if self.is_native_strata_family():
             return "yes"
@@ -1838,7 +1863,7 @@ class Runner:
                 path, desc, installed = None, None, False
         return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=s.data_dir,
                                  config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
-                                 backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None)
+                                 backend=self.loop_backend() if S.loop_on(s) and self.is_qwen4() else None)
 
     def loop_backend(self) -> str | None:
         """The engine backend of this computer ("cuda" / "hip" / "metal"), for the Loop table (qwen4_family.LOOP_READY); None when it cannot be told (that counts as cuda)."""
@@ -2715,7 +2740,7 @@ class Runner:
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():
             from strata_control import qwen4_family          # a .strata build: the profile carries a number of requests only where the engine takes one (STRATA_BUILD_FLAG_READY["parallel"]) and Loop is off
-            if str(self.s.model) in qwen4_family.BUILDS and (not qwen4_family.parallel_offered(str(self.s.model), self.loop_backend()) or str(self.s.loop or "").lower() == "on"):
+            if str(self.s.model) in qwen4_family.BUILDS and (not qwen4_family.parallel_offered(str(self.s.model), self.loop_backend()) or qwen4_family.loop_passes_of(self.s.loop) >= 2):
                 parallel = None
         if parallel and not self.s.parallel and self.one_request_for_dflash2(config):
             parallel = None                                  # the slots Strata fills in by itself would keep the MTP: DFlash2 answers one request at a time

@@ -11,6 +11,7 @@
 #include "q4_kv_elastic.hpp"
 
 #include "ling32_kernels.hpp"
+#include "strata/kernels/mrope.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -57,6 +58,8 @@ public:
         attn_.assign(nl * T_ * S_, {});
         pos_.assign(nl * T_ * S_, 0);
         pending_n_.assign(nl * T_ * S_, 0);
+        slot_mrope_.assign(S_, nullptr);
+        slot_mrope_custom_.assign(S_, 0);
         kes_.clear();
         kes_.push_back(opt.kv_elastic);
         for (KvElastic* k : opt.kv_elastic_more) kes_.push_back(k);
@@ -269,6 +272,9 @@ public:
     // ---- batch slots (--parallel): every slot has its own recurrent state, conv history, KV and indexer state
     int slots() const override { return S_; }
     void set_slot(int k) override { slot_ = std::max(0, std::min(k, S_ - 1)); base_ = slot_ * nl_ * T_; }
+    void set_slot_mrope(int slot, const int32_t* d_tab, bool custom) override {
+        if (slot >= 0 && slot < S_) { slot_mrope_[slot] = d_tab; slot_mrope_custom_[slot] = custom ? 1 : 0; }
+    }
     void reset_slot(int k) override {
         if (!m_ || k < 0 || k >= S_) return;
         const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
@@ -315,26 +321,45 @@ public:
         gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
-        if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
-                const int sl = il + slots_of[r] * nl_ * T_;
-                A& a = attn_[sl];
-                if (!attn_state_present(a.st)) { e = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
-                if (pos_of[r] != pos_[sl]) { e = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
-                const float* qp = pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim();
-                const float* kp = pj_k_ + static_cast<size_t>(r) * c.kv_dim();
-                const float* vp = pj_v_ + static_cast<size_t>(r) * c.kv_dim();
-                const float* ip = pj_ix_ + static_cast<size_t>(r) * as_.ix_width();
-                float* op = pj_o_ + static_cast<size_t>(r) * c.q_dim();
-                if (dec_ok_) {   // the same kernels as the single request's graph decode (device position record per worker)
-                    const AttnDecodeDev& dd = k >= 0 ? wd_[k] : dec_;
-                    attn_decode_set_pos(as_, dd, pos_of[r], st);
-                    if (!attn_decode_dev(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, dd, qp, kp, vp, ip, op, st, e)) return false;
-                } else if (!attn_run(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, qp, kp, vp, ip, 1, pos_of[r], op, st, e, opt_, nullptr)) {
+        bool any_custom_mrope = false;
+        for (int r = 0; r < B; ++r)
+            if (slots_of[r] >= 0 && slots_of[r] < S_ && slot_mrope_custom_[slots_of[r]]) { any_custom_mrope = true; break; }
+        auto run_row = [&](int r, int k, cudaStream_t st, std::string& e) -> bool {
+            const int sl = il + slots_of[r] * nl_ * T_;
+            A& a = attn_[sl];
+            if (!attn_state_present(a.st)) { e = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+            if (pos_of[r] != pos_[sl]) { e = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
+            const float* qp = pj_q_ + static_cast<size_t>(r) * 2 * c.q_dim();
+            const float* kp = pj_k_ + static_cast<size_t>(r) * c.kv_dim();
+            const float* vp = pj_v_ + static_cast<size_t>(r) * c.kv_dim();
+            const float* ip = pj_ix_ + static_cast<size_t>(r) * as_.ix_width();
+            float* op = pj_o_ + static_cast<size_t>(r) * c.q_dim();
+            if (dec_ok_) {   // the same kernels as the single request's graph decode (device position record per worker)
+                const AttnDecodeDev& dd = k >= 0 ? wd_[k] : dec_;
+                attn_decode_set_pos(as_, dd, pos_of[r], st);
+                if (!attn_decode_dev(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, dd, qp, kp, vp, ip, op, st, e)) return false;
+            } else if (!attn_run(as_, a.w, a.st, k >= 0 ? wa_[k] : asc_, qp, kp, vp, ip, 1, pos_of[r], op, st, e, opt_, nullptr)) {
+                return false;
+            }
+            pos_[sl] = pos_of[r] + 1;
+            return true;
+        };
+        if (any_custom_mrope) {
+            for (int r = 0; r < B; ++r) {
+                if (slot_mrope_[slots_of[r]]) strata::kernels::mrope_table_set(slot_mrope_[slots_of[r]]);
+                if (!run_row(r, -1, s, err)) {
+                    if (slot_mrope_[slot_]) strata::kernels::mrope_table_set(slot_mrope_[slot_]);
                     return false;
                 }
-                pos_[sl] = pos_of[r] + 1;
-                return true;
-            })) return false;
+            }
+            if (slot_mrope_[slot_]) strata::kernels::mrope_table_set(slot_mrope_[slot_]);
+        } else {
+            const bool swap_ident = B > 0 && slot_mrope_custom_[slot_] && slots_of[0] >= 0 && slots_of[0] < S_ && slot_mrope_[slots_of[0]] != nullptr;
+            if (swap_ident) strata::kernels::mrope_table_set(slot_mrope_[slots_of[0]]);
+            const bool ok = for_rows(B, s, err, run_row);
+            if (swap_ident && slot_mrope_[slot_]) strata::kernels::mrope_table_set(slot_mrope_[slot_]);
+            if (!ok) return false;
+        }
         L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, B, y, D_, s);
         return true;
@@ -379,9 +404,14 @@ public:
             if (a.pending) { err = "attn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
             if (pos_of[j] != pos_[sl]) { err = "attn_seg: slot " + std::to_string(slots_of[j]) + " position " + std::to_string(pos_of[j]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
             const size_t r = static_cast<size_t>(row0[j]);
-            if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), s, err, opt_, nullptr)) return false;
+            if (slots_of[j] >= 0 && slots_of[j] < S_ && slot_mrope_[slots_of[j]]) strata::kernels::mrope_table_set(slot_mrope_[slots_of[j]]);
+            if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), s, err, opt_, nullptr)) {
+                if (slot_mrope_[slot_]) strata::kernels::mrope_table_set(slot_mrope_[slot_]);
+                return false;
+            }
             pos_[sl] = pos_of[j] + nn[j];
         }
+        if (slot_mrope_[slot_]) strata::kernels::mrope_table_set(slot_mrope_[slot_]);
         L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
         return true;
@@ -588,6 +618,8 @@ private:
     std::vector<int> pos_;
     std::vector<int> pending_n_;
     std::vector<KvElastic*> kes_;   // one per batch slot (slot 0: opt.kv_elastic)
+    std::vector<const int32_t*> slot_mrope_;
+    std::vector<uint8_t> slot_mrope_custom_;
     int pass_ = 0, T_ = 1, nl_ = 40;
     int S_ = 1, slot_ = 0, base_ = 0;   // batch slots, the current slot, its first state index
     int KW_ = 0;                          // worker streams for the per-slot recurrences of a batched step (0: run them on the caller's stream)
