@@ -207,8 +207,6 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     if announce:
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
-        if has_vision_block(cfg) and mmproj_gone(cfg):
-            print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
     if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
         mtp = None

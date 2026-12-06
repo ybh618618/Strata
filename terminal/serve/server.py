@@ -3408,9 +3408,7 @@ class Vision:
     @staticmethod
     def reader_args(cfg: dict) -> list:
         absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
-        args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"])]
-        if cfg.get("model"):
-            args += ["--model", absolute(cfg["model"])]
+        args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -5049,13 +5047,9 @@ class Service:
         return room
 
     def has_vision(self) -> bool:
-        """Whether this server can read images: either a separate vision encoder (Flash-Next, Qwen4)
+        """Whether this server can read images: either a separate vision encoder (Flash-Next)
         or an in-process Hy4-Flash / Inkling-2-Mini engine that reported `images=1`."""
         if self.vision is not None:
-            if getattr(self.engine, "q4s_engine", False):
-                info = getattr(self.engine, "info", None) or {}
-                if "images" in info and int(info.get("images") or 0) != 1:
-                    return False
             return True
         return bool((self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "q4s", False)) and (getattr(self.engine, "info", None) or {}).get("images") == 1)
 
@@ -6118,7 +6112,7 @@ class Service:
         if images:
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
                 raise ValueError("offline mode cannot download an image URL; send a data: image instead")
-            if self.vision is None or not self.has_vision():
+            if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
             # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
@@ -10123,9 +10117,6 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         lazy = a.lazy or cfg.get("lazy_load") is True
         for line in card_roles_lines(cfg):             # the card roles: said first; every card Off stops here, before anything touches a card
             print(line, flush=True)
-        if cfg.get("vision") and qwen4_kind.is_qwen4(cfg) and qwen4_kind.mmproj_gone(cfg):
-            print(f"[strata] Qwen4-35B-A3B: {qwen4_kind.MISSING_MMPROJ_NOTE}", flush=True)
-            cfg = {**cfg, "vision": None}
         if cfg.get("vision"):
             elastic = cfg["vision"].get("elastic") is True
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else

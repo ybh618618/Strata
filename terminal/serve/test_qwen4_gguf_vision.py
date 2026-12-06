@@ -86,9 +86,8 @@ class SevenNineOhFive(unittest.TestCase):
     def test_a_strata_tier_on_the_standalone_host_is_as_before(self):
         cfg = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "backend": "cuda", "drafting": "off",
                "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/ple.gguf", "--vision", SHARD, "--ctx", "32768"], "vision": dict(SECTION)}
-        with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"vision": False}):
-            args = K.extra_args(cfg, cfg["args"], None, announce=False)
-            self.assertNotIn("--vision", args)      # when vision is gated off, a valid section does not override it
+        args = K.extra_args(cfg, cfg["args"], None, announce=False)
+        self.assertNotIn("--vision", args)          # the engine takes no pictures there yet: unchanged, a valid section does not change it
 
     def test_helpers(self):
         self.assertEqual(K.bare_vision(["--a", "--vision", "p", "--b"]), ["--a", "--vision", "--b"])

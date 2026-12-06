@@ -8158,8 +8158,6 @@ def qwen4_off_cleaner(a, loop_on: bool):
             for key in (qwen4_family.LOOP_CONFIG_KEY, qwen4_family.LOOP_PASSES_CONFIG_KEY, qwen4_family.LOOP_DIRECT_CONFIG_KEY):
                 cfg.pop(key, None)
             _drop_flags(cfg, frozenset(qwen4_family.ALL_LOOP_FLAGS))
-        if not qwen4_vision_wanted(a):
-            cfg.pop("vision", None)
         if said_mtp == "off":
             for key in (qwen4_family.MTP_CONFIG_KEY, qwen4_family.MTP_MODE_KEY, qwen4_family.MTP_SPEC_CONFIG_KEY):
                 cfg.pop(key, None)
@@ -12352,29 +12350,6 @@ def qwen4_metal_vision(paths: dict, vision_strata: Path | None) -> bool:
         warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
         return False
     return paths["mmproj"].is_file()
-
-
-def qwen4_strata_vision(vision_strata: Path | None) -> Path | None:
-    """The picture reader of a .strata tier on CUDA/Linux/Windows: qwen4_vision_strata_to_gguf.py writes mmproj-Qwen4-35B-A3B-Vision.gguf beside Vision.strata once.
-    Optional: a missing tool or any failure is one warning and None (pictures off), never a failed install."""
-    if vision_strata is None or not Path(vision_strata).is_file():
-        return None
-    mmproj = qwen4_family.vision_mmproj_path(vision_strata)
-    if qwen4_fresh(mmproj, vision_strata):
-        return mmproj
-    tool = ROOT / qwen4_family.VISION_TOOL
-    if not tool.is_file():
-        warn(f"the tool that converts the picture reader ({qwen4_family.VISION_TOOL}) is not in this Strata: pictures are off for this build")
-        return None
-    try:
-        qwen4_ensure_zstd()
-        mmproj.parent.mkdir(parents=True, exist_ok=True)
-        say("  Converting the picture reader ...")
-        run([sys.executable, str(tool), "--strata", str(vision_strata), "--out", str(mmproj)])
-    except (SystemExit, subprocess.SubprocessError, OSError) as e:
-        warn(f"the picture reader could not be prepared ({e}): pictures are off for this build")
-        return None
-    return mmproj if mmproj.is_file() else None
 
 
 def qwen4_metal_prepare(paths: dict, strata: Path, ple: Path, tok: dict, mtp_strata: Path | None) -> bool:

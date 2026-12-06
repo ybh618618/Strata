@@ -1,4 +1,4 @@
-"""Unit tests for Qwen4-35B-A3B Windows/Linux CUDA .strata Vision support and Loop=3 support."""
+"""Unit tests for Qwen4-35B-A3B Windows/Linux CUDA .strata native Vision support and Loop=3 support."""
 
 from __future__ import annotations
 
@@ -19,79 +19,55 @@ from strata_control import qwen4_family as F, tune_knobs  # noqa: E402
 
 
 class FeatureACudaStrataVision(unittest.TestCase):
-    def test_vision_ready_on_cuda_for_all_strata_builds(self):
-        self.assertTrue(F.STRATA_BUILD_FLAG_READY["vision"])
-        for build in F.BUILDS:
-            self.assertTrue(F.vision_ready(build, "cuda"), build)
-            self.assertTrue(F.vision_ready(build), build)
-
-    def test_vision_mmproj_path_and_section_helpers(self):
-        with tempfile.TemporaryDirectory() as d:
-            vis = Path(d) / F.VISION_FILE
-            mm = F.vision_mmproj_path(vis)
-            self.assertEqual(mm, Path(d) / "mmproj-Qwen4-35B-A3B-Vision.gguf")
-            sec_gpu = F.strata_vision_section("C:/engine/strata-vision.exe", mm, Path(d) / "Qwen4-35B-A3B-Compact.strata", gpu=True, max_tokens=1024)
-            self.assertEqual(sec_gpu["exe"], "C:/engine/strata-vision.exe")
-            self.assertEqual(sec_gpu["mmproj"], str(mm))
-            self.assertTrue(sec_gpu["gpu"])
-            self.assertEqual(sec_gpu["max_tokens"], 1024)
-            sec_cpu = F.strata_vision_section("C:/engine/strata-vision.exe", mm, Path(d) / "Qwen4-35B-A3B-Compact.strata", gpu=False, max_tokens=300, threads=8)
-            self.assertFalse(sec_cpu["gpu"])
-            self.assertEqual(sec_cpu["threads"], 8)
-
-    def test_ensure_vision_mmproj_runs_converter_once(self):
-        with tempfile.TemporaryDirectory() as d:
-            vis = Path(d) / F.VISION_FILE
-            vis.write_bytes(b"STRATA\x00\x01")
-            out = Path(d) / F.VISION_MMPROJ
-            calls = []
-
-            def fake_run(argv, **kw):
-                calls.append(argv)
-                out.write_bytes(b"GGUF-mmproj")
-                return mock.Mock(returncode=0)
-
-            with mock.patch("subprocess.run", side_effect=fake_run):
-                got1 = F.ensure_vision_mmproj(vis, out, root=ROOT)
-                got2 = F.ensure_vision_mmproj(vis, out, root=ROOT)
-            self.assertEqual(got1, out)
-            self.assertEqual(got2, out)
-            self.assertEqual(len(calls), 1)
-            self.assertIn("qwen4_vision_strata_to_gguf.py", calls[0][1])
+    def test_vision_ready_on_cuda_for_all_strata_builds_with_0175_engine(self):
+        self.assertFalse(F.STRATA_BUILD_FLAG_READY["vision"])
+        self.assertEqual(F.ENGINE_FEATURE_MIN["vision"], "0.1.75")
+        with mock.patch.object(F, "installed_engine_version", return_value="0.1.75.2"):
+            self.assertTrue(F.strata_vision_ready())
+            for build in F.BUILDS:
+                self.assertTrue(F.vision_ready(build, "cuda"), build)
+                self.assertTrue(F.vision_ready(build), build)
+            args = F.engine_args("C:/m/Qwen4-35B-A3B-Compact.strata", ple="C:/m/ple.gguf", vision="C:/m/Qwen4-35B-A3B-Vision.strata", ctx=32768, backend="cuda")
+            self.assertEqual(args[args.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")
 
     def test_strata_q4_lite_has_vision_follows_engine_info_images(self):
-        vis = mock.Mock()
         svc_yes = object.__new__(server.Service)
-        svc_yes.vision = vis
+        svc_yes.vision = None
         svc_yes.hy4 = svc_yes.inkling = svc_yes.ling32 = False
+        svc_yes.q4s = True
         svc_yes.engine = mock.Mock(q4s_engine=True, info={"images": 1})
         self.assertTrue(svc_yes.has_vision())
 
         svc_no = object.__new__(server.Service)
-        svc_no.vision = vis
+        svc_no.vision = None
         svc_no.hy4 = svc_no.inkling = svc_no.ling32 = False
+        svc_no.q4s = True
         svc_no.engine = mock.Mock(q4s_engine=True, info={"images": 0})
         self.assertFalse(svc_no.has_vision())
 
-    def test_strata_engine_args_drops_vision_cli_flag_cleanly(self):
+    def test_strata_engine_args_passes_native_vision_when_engine_supports_it(self):
         cfg = {
             "exe": "component:strata-q4-lite/strata-q4-lite",
             "arch": F.ARCH,
             "model_name": "qwen4-35b-a3b-compact",
             "backend": "cuda",
-            "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/ple.gguf", "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata", "--max-ctx", "32768"],
-            "vision": {"exe": "C:/engine/strata-vision.exe", "mmproj": "C:/m/mmproj-Qwen4-35B-A3B-Vision.gguf", "gpu": True, "max_tokens": 1024},
+            "args": ["--model", "C:/m/Qwen4-35B-A3B-Compact.strata", "--ple-gguf", "C:/m/ple.gguf",
+                     "--vision", "C:/m/Qwen4-35B-A3B-Vision.strata", "--vision-device", "gpu", "--max-ctx", "32768"],
         }
-        with mock.patch.object(F, "required_files_missing", return_value=[]), mock.patch.object(K, "mmproj_gone", return_value=False):
+        with mock.patch.object(F, "required_files_missing", return_value=[]),              mock.patch.object(F, "installed_engine_version", return_value="0.1.75.2"),              mock.patch.object(K, "engine_reads_pictures", return_value=True):
             args = K.strata_engine_args(cfg, announce=False)
-        self.assertNotIn("--vision", args)
-        self.assertIn("--model", args)
-        self.assertIn("--max-ctx", args)
+        self.assertEqual(args[args.index("--vision") + 1], "C:/m/Qwen4-35B-A3B-Vision.strata")
+        self.assertEqual(args[args.index("--vision-device") + 1], "gpu")
+
+        with mock.patch.object(F, "required_files_missing", return_value=[]),              mock.patch.object(F, "installed_engine_version", return_value="0.1.75.2"),              mock.patch.object(K, "engine_reads_pictures", return_value=False):
+            args_old = K.strata_engine_args(cfg, announce=False)
+        self.assertNotIn("--vision", args_old)
+        self.assertNotIn("--vision-device", args_old)
 
     def test_runner_derive_config_handles_vision_gpu_cpu_off(self):
         with tempfile.TemporaryDirectory() as d:
-            mm = Path(d) / F.VISION_MMPROJ
-            mm.write_bytes(b"mmproj")
+            vis = Path(d) / F.VISION_FILE
+            vis.write_bytes(b"vision")
             model = Path(d) / "Qwen4-35B-A3B-Compact.strata"
             model.write_bytes(b"strata")
             base = {
@@ -103,16 +79,23 @@ class FeatureACudaStrataVision(unittest.TestCase):
                 "drafting": "off",
                 "args": ["--model", str(model), "--max-ctx", "32768"],
             }
-            with mock.patch.object(F, "find_vision_reader", return_value=Path(d) / "strata-vision.exe"):
-                cfg_gpu = R.derive_config(base, S.LaunchSettings(family=F.FAMILY, vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
-                self.assertEqual(cfg_gpu["vision"]["mmproj"], str(mm))
-                self.assertTrue(cfg_gpu["vision"]["gpu"])
+            with mock.patch.object(F, "installed_engine_version", return_value="0.1.75.2"),                  mock.patch.object(F, "find_vision", return_value=vis):
+                cfg_on = R.derive_config(base, S.LaunchSettings(family=F.FAMILY, vision="on"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+                self.assertNotIn("vision", cfg_on)
+                self.assertIn("--vision", cfg_on["args"])
+                self.assertEqual(cfg_on["args"][cfg_on["args"].index("--vision") + 1], str(vis))
 
-                cfg_cpu = R.derive_config(cfg_gpu, S.LaunchSettings(family=F.FAMILY, vision="cpu"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
-                self.assertFalse(cfg_cpu["vision"]["gpu"])
+                cfg_cpu = R.derive_config(cfg_on, S.LaunchSettings(family=F.FAMILY, vision="cpu"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+                self.assertNotIn("vision", cfg_cpu)
+                self.assertEqual(cfg_cpu["args"][cfg_cpu["args"].index("--vision-device") + 1], "cpu")
+
+                cfg_gpu = R.derive_config(cfg_cpu, S.LaunchSettings(family=F.FAMILY, vision="gpu"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
+                self.assertEqual(cfg_gpu["args"][cfg_gpu["args"].index("--vision-device") + 1], "gpu")
 
                 cfg_off = R.derive_config(cfg_gpu, S.LaunchSettings(family=F.FAMILY, vision="off"), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
                 self.assertNotIn("vision", cfg_off)
+                self.assertNotIn("--vision", cfg_off["args"])
+                self.assertNotIn("--vision-device", cfg_off["args"])
 
 
 class FeatureBLoop3Support(unittest.TestCase):

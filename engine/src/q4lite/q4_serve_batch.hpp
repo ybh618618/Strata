@@ -171,10 +171,9 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
         const size_t p2 = p1 == std::string::npos ? p1 : bline.find(' ', p1 + 1);
         if (p2 == std::string::npos) { proto(co ? "ERR expected: BCO <slot> <ids>" : "ERR expected: BGEN <slot> <max_new> [key=value ...] <ids>"); return; }
         const int k = std::atoi(bline.substr(p1 + 1, p2 - p1 - 1).c_str());
-        const bool is_bgeni = !co && bline.rfind("BGENI ", 0) == 0;
         GenReq q;
         std::string perr;
-        if (!parse_gen((co ? "GEN 1" : (is_bgeni ? "GENI" : "GEN")) + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
+        if (!parse_gen((co ? "GEN 1" : "GEN") + bline.substr(p2), q, perr)) { proto("ERR %s", perr.c_str()); return; }
         if (k < 0 || k >= S || sl[k].st != St::Idle) { proto(co ? "ERR BCO: no such free slot" : "ERR BGEN: no such free slot"); return; }
         if (q.has_image) { proto("ERR image: a picture request runs as a single request (GEN) while no other request is running"); return; }
         if (mm_dirty) {   // the last single request was a picture: the identity table back, and slot 0 starts over (its cells were rotated by the picture's positions)
@@ -288,8 +287,8 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
     auto handle = [&](const std::string& l) -> int {   // 0 go on, 1 quit, 2 fatal
         if (l == "QUIT") return 1;
         if (l.empty()) return 0;
-        if (l.rfind("BGEN ", 0) == 0 || l.rfind("BGENI ", 0) == 0) {
-            const int k = std::atoi(l.c_str() + (l[4] == 'I' ? 6 : 5));
+        if (l.rfind("BGEN ", 0) == 0) {
+            const int k = std::atoi(l.c_str() + 5);
             if (k >= 0 && k < S && sl[k].st == St::Prefill && sl[k].co) { sl[k].held = l; return 0; }   // the slot is still reading its BCO prompt: the BGEN follows it
             admit(l, false);
             return 0;
@@ -301,7 +300,7 @@ inline int q4_serve_batch(Q4Engine& E, const ServeCfg& cfg) {
             return 0;
         }
         if (l.rfind("BYIELD ", 0) == 0) return 0;   // (a prompt being read does not give way: it finishes)
-        if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+        if (l.rfind("GEN ", 0) == 0) {
             if (any_busy()) { proto("ERR GEN: batch slots busy"); return 0; }
             return solo(l) ? 2 : 0;
         }

@@ -987,25 +987,30 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         else:
             cfg.pop(qwen4_family.LOOP_DIRECT_CONFIG_KEY, None)
             cfg.pop(qwen4_family.LOOP_PASSES_CONFIG_KEY, None)
-        if s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend")):         # pictures: off (or a build whose engine reads none) takes the Vision flag and section out of this start
+        if s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend")):         # pictures: off (or a build whose engine reads none) takes the Vision flags and section out of this start
             cfg.pop("vision", None)
             if isinstance(cfg.get("args"), list):
                 cargs = [str(a) for a in cfg["args"]]
-                vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
-                while vflag in cargs:
-                    at = cargs.index(vflag)
-                    del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
+                for vflag in (qwen4_family.ENGINE_FILE_FLAGS["vision"], "--vision-device", "--vision-max-pixels", qwen4_family.VISION_RESERVE_FLAG):
+                    while vflag in cargs:
+                        at = cargs.index(vflag)
+                        del cargs[at:at + (2 if at + 1 < len(cargs) and not cargs[at + 1].startswith("--") else 1)]
                 cfg["args"] = cargs
         elif qwen4_family.vision_ready(q4_build, cfg.get("backend")):
-            if isinstance(cfg.get("vision"), dict) and s.vision in ("gpu", "cpu"):
+            if qwen4_family.uses_standalone_host(q4_build, cfg.get("backend")):                                # strata-q4-lite 0.1.75+: native in-process --vision Vision.strata (no external strata-vision subprocess)
+                cargs = [str(a) for a in (cfg.get("args") or [])] if isinstance(cfg.get("args"), list) else []
+                vflag = qwen4_family.ENGINE_FILE_FLAGS["vision"]
+                if vflag not in cargs:
+                    vis_strata = qwen4_family.find_vision(qwen4_family.model_arg(cargs))
+                    if vis_strata is not None:
+                        cargs += [vflag, str(vis_strata)]
+                        cfg["args"] = cargs
+                if vflag in cargs:
+                    cfg.pop("vision", None)
+                    if s.vision in ("gpu", "cpu") and "--vision-device" not in extra:
+                        extra = {**extra, "--vision-device": s.vision}
+            elif isinstance(cfg.get("vision"), dict) and s.vision in ("gpu", "cpu"):
                 cfg["vision"] = {**cfg["vision"], "gpu": s.vision == "gpu"}
-            elif not cfg.get("vision") and qwen4_family.uses_standalone_host(q4_build, cfg.get("backend")):
-                m_arg = qwen4_family.model_arg(cfg.get("args"))
-                vis_strata = qwen4_family.find_vision(m_arg)
-                mmproj = qwen4_family.find_vision_mmproj(m_arg) or (qwen4_family.ensure_vision_mmproj(vis_strata) if vis_strata else None)
-                reader = qwen4_family.find_vision_reader()
-                if mmproj is not None and reader is not None:
-                    cfg["vision"] = qwen4_family.strata_vision_section(reader, mmproj, m_arg, gpu=(s.vision != "cpu"))
     if "--draft" in extra and not is_inkling:                # --draft on|off is Inkling-2-Mini's engine option: the other engines do not take it
         extra = {k: v for k, v in extra.items() if k != "--draft"}
     a_changes, e_changes = S.as_argv_changes(extra, bool_flags, word_flags) if extra else ({}, {})
@@ -1019,6 +1024,14 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg[key] = _ua_off.flat([g for g in _ua_off.groups(cfg[key]) if _ua_off.flag_of(g) not in loop_flags])
         if not cfg.get(_ua_off.USER_KEY):
             cfg.pop(_ua_off.USER_KEY, None)
+    if is_qwen4 and (s.vision in ("off", "no") or not qwen4_family.vision_ready(q4_build, cfg.get("backend"))):
+        from strata_control import user_args as _ua_vis
+        vis_flags = frozenset((qwen4_family.ENGINE_FILE_FLAGS["vision"], "--vision-device", "--vision-max-pixels", qwen4_family.VISION_RESERVE_FLAG))
+        for key in ("args", _ua_vis.USER_KEY):
+            if isinstance(cfg.get(key), list):
+                cfg[key] = _ua_vis.flat([g for g in _ua_vis.groups(cfg[key]) if _ua_vis.flag_of(g) not in vis_flags])
+        if not cfg.get(_ua_vis.USER_KEY):
+            cfg.pop(_ua_vis.USER_KEY, None)
     if e_changes:
         cfg["env"] = tune_knobs.apply_to_env(dict(cfg.get("env") or {}), e_changes)
     from strata_control import draft_layer

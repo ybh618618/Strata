@@ -484,7 +484,7 @@ ENGINE_FLAGS_VERIFIED = True          # ENGINE_FILE_FLAGS is the table of the GG
 STRATA_BUILD_FLAGS = {"model": "--model", "ple": "--ple-gguf", "ctx": "--max-ctx", "device": "--device", "mtp": "--mtp", "spec": "--spec", "vision": "--vision", "loop": ENGINE_FILE_FLAGS["loop"], "loop_passes": ENGINE_LOOP_STEPS_FLAG, "parallel": "--parallel"}
 #: which flags the strata-q4-lite engine takes today (CORE-API.md section 0): flip each to True when CORE-API.md / `strata-q4-lite --version` says it is there.  mtp (+ --spec K): the MTP worker, ETA
 #: 11:30; vision: after text + Loop; loop: Q4-LOOP's strata spelling `--loop 2 --loop-file PATH`; serve: the engine's `--serve` (SHIP worker), without which a strata build cannot be started by Strata.
-STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": True, "loop": True, "serve": True, "parallel": False}
+STRATA_BUILD_FLAG_READY = {"model": True, "ple": True, "ctx": True, "device": True, "mtp": True, "vision": False, "loop": True, "serve": True, "parallel": False}
 #: what a .strata tier takes on a Mac (Metal): converted at install and run on `strata` (qwen4exp), so the draft layer (`--mtp <rt> --spec 2`) and pictures (Vision.strata converted to the mmproj, the Metal
 #: tower) work today; Loop is coming (LOOP_READY).  ONE table, mirrored in app/host/server/qwen4.mjs and src/lib/qwen4.ts (the host test parses this dict and pins the three).
 STRATA_METAL_READY = {"mtp": True, "vision": True, "loop": True}
@@ -672,9 +672,7 @@ GGUF_ABOUT = "Unsloth's UD-Q4_K_XL GGUF of the model, community-supported (the s
 #:                            existing picture reader takes it: the config's "vision" section {exe: strata-vision, mmproj, model: D/<Tier>.gguf, gpu: true} and a bare --vision in the engine args)
 METAL_TOOLS = {"to_gguf": "tools/qwen4_strata_to_gguf.py", "mtp_to_gguf": "tools/qwen4_mtp_strata_to_gguf.py", "pack_fix": "tools/qwen4_strata_pack_fix.py", "iq_pack": "tools/iq_pack.py",
                "vision_to_gguf": "tools/qwen4_vision_strata_to_gguf.py"}
-VISION_MMPROJ = "mmproj-Qwen4-35B-A3B-Vision.gguf"
-VISION_TOOL = "tools/qwen4_vision_strata_to_gguf.py"
-METAL_VISION_GGUF = VISION_MMPROJ
+METAL_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
 METAL_SUBDIR = "metal"                                       # <models>/qwen4-35b-a3b/metal/<tier>/
 METAL_MTP_GGUF = "mtp-q2_0.gguf"
 METAL_PROFILE_FILE = "profile.bin"
@@ -714,81 +712,6 @@ def metal_vision_section(reader, paths: dict, max_tokens: int) -> dict:
     """The run config's "vision" section of a Mac tier: the picture reader program `strata-vision` of the engine package, the mmproj converted from Vision.strata, the converted model (opened vocab-only)
     and the Metal tower on (`gpu`: true is the Mac build's default)."""
     return {"exe": str(reader), "mmproj": str(paths["mmproj"]), "model": str(paths["gguf"]), "gpu": True, "max_tokens": int(max_tokens)}
-
-
-def vision_mmproj_path(vision_strata: str | os.PathLike) -> Path:
-    """The converted mmproj GGUF placed beside `Qwen4-35B-A3B-Vision.strata` in the Qwen4 model folder."""
-    return Path(vision_strata).parent / VISION_MMPROJ
-
-
-def find_vision_mmproj(model: str | os.PathLike | None, extra_dirs=()) -> Path | None:
-    """An existing converted `mmproj-Qwen4-35B-A3B-Vision.gguf` next to the model or in `extra_dirs`."""
-    dirs = ([Path(model).parent] if model else []) + [Path(d) for d in extra_dirs]
-    for d in dirs:
-        p = d / VISION_MMPROJ
-        try:
-            if p.is_file() and p.stat().st_size > 0:
-                return p
-        except OSError:
-            continue
-    return None
-
-
-def find_vision_reader(components=None) -> Path | None:
-    """The installed `strata-vision` executable for Qwen4 (from the `strata-q4-lite` component, or `strata-engine` as fallback). Never raises."""
-    try:
-        from strata_control import engine_component as ec, shape_engine
-        have = shape_engine.installed(SHAPE, components)
-        if have:
-            cand = ec.program_path(have[-1].exe, "strata-vision")
-            if cand.is_file():
-                return cand
-        base = ec.find_installed("strata-engine", components)
-        if base is not None:
-            cand = ec.program_path(base.exe, "strata-vision")
-            if cand.is_file():
-                return cand
-    except Exception:                                        # noqa: BLE001
-        return None
-    return None
-
-
-def strata_vision_section(reader, mmproj, model=None, *, gpu: bool = True, max_tokens: int = 1024, threads: int | None = None) -> dict:
-    """The run config's "vision" section for a .strata build on CUDA/Linux/Windows: `strata-vision` + mmproj converted from Vision.strata."""
-    out: dict = {"exe": str(reader), "mmproj": str(mmproj), "gpu": bool(gpu), "max_tokens": int(max_tokens)}
-    if model:
-        out["model"] = str(model)
-    if threads and not gpu:
-        out["threads"] = int(threads)
-    return out
-
-
-def ensure_vision_mmproj(vision_strata: str | os.PathLike, out: str | os.PathLike | None = None, *, root: str | os.PathLike | None = None) -> Path | None:
-    """Convert `Qwen4-35B-A3B-Vision.strata` once into `mmproj-Qwen4-35B-A3B-Vision.gguf` using `tools/qwen4_vision_strata_to_gguf.py`.
-    Skips conversion if the output already exists and is at least as new as `vision_strata`. Returns the output Path on success, None on failure."""
-    import subprocess
-    import sys
-    src = Path(vision_strata)
-    if not src.is_file():
-        return None
-    dst = Path(out) if out is not None else vision_mmproj_path(src)
-    try:
-        if dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_mtime >= src.stat().st_mtime:
-            return dst
-    except OSError:
-        pass
-    base = Path(root) if root is not None else Path(__file__).resolve().parents[1]
-    tool = base / VISION_TOOL
-    if not tool.is_file():
-        return None
-    try:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        done = subprocess.run([sys.executable, str(tool), "--strata", str(src), "--out", str(dst)], capture_output=True, text=True)
-        if done.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
-            return dst
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return None
 
 
 def build_hf_dir(found: dict, hf) -> Path:

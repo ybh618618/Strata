@@ -23,7 +23,6 @@
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
-#include "q4_vision_io.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -144,8 +143,6 @@ struct GenReq {
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     int pen_last_n = 64, pen_from = -1;
     bool has_image = false;
-    bool is_geni = false;
-    std::string emb_path;              // GENI <max_new> [k=v ...] <emb_path> <ids> (SVE1 record)
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
     std::vector<int> ids;
@@ -177,13 +174,10 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         if (j > i) w.push_back(line.substr(i, j - i));
         i = j;
     }
-    const bool geni = !w.empty() && w[0] == "GENI";
-    if ((geni && w.size() < 4) || (!geni && (w.size() < 3 || w[0] != "GEN"))) {
-        err = geni ? "expected: GENI <max_new> [key=value ...] <emb_path> <ids>"
-                   : "expected: GEN <max_new> [key=value ...] <ids>";
+    if (w.size() < 3 || w[0] != "GEN") {
+        err = "expected: GEN <max_new> [key=value ...] <ids>";
         return false;
     }
-    r.is_geni = geni;
     char* e = nullptr;
     const long mn = std::strtol(w[1].c_str(), &e, 10);
     if (*e || mn < 0) {
@@ -191,9 +185,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         return false;
     }
     r.max_new = static_cast<int>(mn);
-    const size_t opt_end = geni ? (w.size() - 2) : (w.size() - 1);
-    if (geni) { r.emb_path = pct_decode(w[w.size() - 2]); r.has_image = true; }
-    for (size_t k = 2; k < opt_end; ++k) {
+    for (size_t k = 2; k + 1 < w.size(); ++k) {
         const size_t eq = w[k].find('=');
         if (eq == std::string::npos) {
             err = "bad key " + w[k];
@@ -299,26 +291,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
 
 // Pictures of a GEN request: one image=<path> key per <|image_pad|> placeholder (inside <|vision_start|> ... <|vision_end|>); the engine encodes them, expands the run and builds the M-RoPE table.
 // Returns 1: a picture request (q.ids expanded, mp built, the IMG lines sent); 0: text; -1: an ERR line was sent and the request is over.
-inline int pictures_prepare(Q4Engine& E, const ServeCfg& cfg, GenReq& q, MmPrompt& mp) {
-    if (q.is_geni) {
-        if (cfg.loop_passes >= 2 && q.loop_passes != 1) { proto("ERR image: pictures with the Loop are not supported yet (send loop_passes=1)"); return -1; }
-        std::string ierr;
-        if (!E.mm_enabled() && !E.enable_mm(ierr)) { proto("ERR image: %s", ierr.c_str()); return -1; }
-        VisionPrompt vp;
-        if (!load_vision_prompt(q.emb_path, q.ids, cfg.n_embd, cfg.max_ctx, {}, vp, ierr)) { proto("ERR image: %s", ierr.c_str()); return -1; }
-        mp.ids = q.ids;
-        mp.D = cfg.n_embd;
-        mp.table = std::move(vp.mrope);
-        mp.emb = std::move(vp.rows);
-        mp.row.assign(q.ids.size(), nullptr);
-        for (const VisionSpan& sp : vp.spans) {
-            for (int t = 0; t < sp.n_tokens; ++t) {
-                const size_t pos = static_cast<size_t>(sp.start_pos + t);
-                if (pos < mp.row.size()) mp.row[pos] = mp.emb.data() + sp.row_off + static_cast<size_t>(t) * static_cast<size_t>(mp.D);
-            }
-        }
-        return 1;
-    }
+inline int pictures_prepare(const Q4Engine& E, const ServeCfg& cfg, GenReq& q, MmPrompt& mp) {
     const int img_tok = cfg.vision ? cfg.vision->cfg().image_token : 248056;
     if (!q.has_image && std::find(q.ids.begin(), q.ids.end(), img_tok) == q.ids.end()) return 0;
     if (!q.has_image) { proto("ERR image: 0 files for the image placeholders"); return -1; }
