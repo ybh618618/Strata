@@ -39,7 +39,7 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_symbols.cmake)   # -DSTRATA_KEE
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT STRATA_KEEP_SYMBOLS)   # (STRATA_KEEP_SYMBOLS has its own /Z7 + /DEBUG, cmake/strata_symbols.cmake)
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Z7>)
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
 
