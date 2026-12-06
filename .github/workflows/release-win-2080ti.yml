@@ -28,6 +28,8 @@ env:
   BUILD_JOBS: "4"
   STRATA_KEEP_SYMBOLS: "0"
   STRATA_HEADLESS_CI: "1"
+  STRATA_CMAKE_EXTRA: "-DSTRATA_BUILD_HY4_FLASH=OFF"
+  CUDA_SUB_PACKAGES: '["crt", "cublas", "cublas_dev", "cudart", "nvcc", "nvptxcompiler", "nvvm", "nvjitlink", "nvfatbin"]'
 
 jobs:
   meta:
@@ -84,6 +86,11 @@ jobs:
     needs: [meta]
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: sccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -95,6 +102,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Set up MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -111,12 +121,14 @@ jobs:
           }
           cmake --version | Select-Object -First 1
           ninja --version
+          sccache --version
 
-      - name: Install CUDA 13.0.2 Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.35
+      - name: Install minimal CUDA 13.0.2 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: "13.0.2"
           method: "network"
+          sub-packages: ${{ env.CUDA_SUB_PACKAGES }}
 
       - name: Configure CUDA environment
         shell: pwsh
@@ -144,6 +156,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           python tools/packaging/build_cuda_windows.py $env:CUDA_VARIANT
 
+      - name: sccache stats
+        if: always()
+        shell: pwsh
+        run: sccache --show-stats
+
       - name: Upload main engine package
         uses: actions/upload-artifact@v4
         with:
@@ -156,6 +173,11 @@ jobs:
     needs: [meta]
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: sccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -167,6 +189,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
 
       - name: Set up MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -183,12 +208,14 @@ jobs:
           }
           cmake --version | Select-Object -First 1
           ninja --version
+          sccache --version
 
-      - name: Install CUDA 13.0.2 Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.35
+      - name: Install minimal CUDA 13.0.2 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: "13.0.2"
           method: "network"
+          sub-packages: ${{ env.CUDA_SUB_PACKAGES }}
 
       - name: Configure CUDA environment
         shell: pwsh
@@ -217,6 +244,11 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python tools/packaging/build_cuda_windows.py $env:CUDA_VARIANT
+
+      - name: sccache stats
+        if: always()
+        shell: pwsh
+        run: sccache --show-stats
 
       - name: Upload q4_lite engine package
         uses: actions/upload-artifact@v4
