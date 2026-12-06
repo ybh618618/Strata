@@ -319,6 +319,10 @@ jobs:
         with:
           path: artifacts
 
+      - name: Install signing dependency (cryptography)
+        shell: pwsh
+        run: python -m pip install --quiet cryptography
+
       - name: Sign packages, build feed, and verify end-to-end
         shell: pwsh
         env:
@@ -383,7 +387,7 @@ jobs:
             throw "Terminal strata update --check failed against staged release feed (exit $LASTEXITCODE)"
           }
 
-          Write-Host "Staged release assets in $pubOut:"
+          Write-Host "Staged release assets in ${pubOut}:"
           Get-ChildItem -Path $pubOut | Format-Table Name, Length -AutoSize
 
       - name: Clean up signing key file
