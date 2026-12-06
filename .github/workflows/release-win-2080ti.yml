@@ -22,17 +22,68 @@ concurrency:
   group: release-win-2080ti-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  ARCHS: "75"
+  CUDA_VARIANT: "cuda13"
+  BUILD_JOBS: "4"
+  STRATA_KEEP_SYMBOLS: "0"
+  STRATA_HEADLESS_CI: "1"
+
 jobs:
-  build-and-release:
-    name: Build, Sign & Publish Windows sm_75 Release
+  meta:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sequence: ${{ steps.meta.outputs.sequence }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Compute version, tag, and feed sequence
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SEQ: ${{ inputs.sequence }}
+        run: |
+          set -euo pipefail
+          VERSION=$(python3 -c '
+          import re, pathlib
+          text = pathlib.Path("engine/CMakeLists.txt").read_text(encoding="utf-8")
+          m = re.search(r"project\([^)]*VERSION\s+([0-9]+(?:\.[0-9]+)+)", text)
+          assert m, "Could not parse project VERSION from engine/CMakeLists.txt"
+          print(m.group(1))
+          ')
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            TAG="$(printf "%s" "${INPUT_TAG}" | xargs)"
+          else
+            TAG="v${VERSION}-2080ti.${{ github.run_number }}"
+          fi
+          if [ -n "${INPUT_SEQ}" ]; then
+            SEQ="$(printf "%s" "${INPUT_SEQ}" | xargs)"
+          else
+            SEQ="${{ github.run_number }}"
+          fi
+          if ! printf "%s" "${SEQ}" | grep -Eq "^[1-9][0-9]*$"; then
+            echo "Feed sequence must be a positive integer, got: ${SEQ}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "sequence=${SEQ}" >> "$GITHUB_OUTPUT"
+          echo "Version=${VERSION}  Tag=${TAG}  Sequence=${SEQ}"
+
+  build-main-engine:
+    name: Build main Windows CUDA engine (sm_75)
+    needs: [meta]
     runs-on: windows-2022
-    timeout-minutes: 240
-    env:
-      ARCHS: "75"
-      CUDA_VARIANT: "cuda13"
-      BUILD_JOBS: "4"
-      STRATA_KEEP_SYMBOLS: "0"
-      STRATA_HEADLESS_CI: "1"
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -56,26 +107,19 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja -y --no-progress
-            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
             "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
-          cl 2>&1 | Select-Object -First 2
           cmake --version | Select-Object -First 1
           ninja --version
-          python --version
 
       - name: Install CUDA 13.0.2 Toolkit
         uses: Jimver/cuda-toolkit@v0.2.35
-        id: cuda-toolkit
         with:
           cuda: "13.0.2"
           method: "network"
 
-      - name: Configure CUDA environment and release metadata
+      - name: Configure CUDA environment
         shell: pwsh
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_SEQ: ${{ inputs.sequence }}
         run: |
           $ErrorActionPreference = 'Stop'
           $cudaRoot = $env:CUDA_PATH
@@ -90,31 +134,6 @@ jobs:
           (Join-Path $cudaRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & (Join-Path $cudaRoot 'bin\nvcc.exe') --version
 
-          $cmakeText = Get-Content -Raw -Path "engine/CMakeLists.txt"
-          if ($cmakeText -notmatch 'project\([^)]*VERSION\s+([0-9]+(?:\.[0-9]+)+)') {
-            throw "Could not parse project VERSION from engine/CMakeLists.txt"
-          }
-          $version = $Matches[1]
-          $tag = if ("${{ github.ref_type }}" -eq "tag") {
-            "${{ github.ref_name }}"
-          } elseif ($env:INPUT_TAG) {
-            $env:INPUT_TAG.Trim()
-          } else {
-            "v$version-2080ti.${{ github.run_number }}"
-          }
-          $seq = if ($env:INPUT_SEQ) {
-            $env:INPUT_SEQ.Trim()
-          } else {
-            "${{ github.run_number }}"
-          }
-          if ($seq -notmatch '^[1-9][0-9]*$') {
-            throw "Feed sequence must be a positive integer, got: $seq"
-          }
-          "STRATA_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "FEED_SEQUENCE=$seq" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "Version=$version  Tag=$tag  Sequence=$seq"
-
       - name: Build main Windows CUDA engine (sm_75)
         shell: pwsh
         env:
@@ -124,7 +143,68 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python tools/packaging/build_cuda_windows.py $env:CUDA_VARIANT
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:BUILD, $env:BUILD_VISION_DIR
+
+      - name: Upload main engine package
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-main-sm75
+          path: out-engine-main
+          retention-days: 1
+
+  build-q4lite-engine:
+    name: Build q4_lite shape Windows CUDA engine (sm_75)
+    needs: [meta]
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja and CMake are available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          cmake --version | Select-Object -First 1
+          ninja --version
+
+      - name: Install CUDA 13.0.2 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: "13.0.2"
+          method: "network"
+
+      - name: Configure CUDA environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaRoot = $env:CUDA_PATH
+          if (-not $cudaRoot -or -not (Test-Path (Join-Path $cudaRoot 'bin\nvcc.exe'))) {
+            $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
+          }
+          if (-not (Test-Path (Join-Path $cudaRoot 'bin\nvcc.exe'))) {
+            throw "nvcc.exe not found under $cudaRoot"
+          }
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH_V13_0=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $cudaRoot 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $cudaRoot 'bin\nvcc.exe') --version
 
       - name: Build q4_lite shape Windows CUDA engine (sm_75)
         shell: pwsh
@@ -137,10 +217,35 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           python tools/packaging/build_cuda_windows.py $env:CUDA_VARIANT
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $env:BUILD, $env:Q4LITE_BUILD, $env:BUILD_VISION_DIR
+
+      - name: Upload q4_lite engine package
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-q4lite-sm75
+          path: out-engine-q4lite
+          retention-days: 1
+
+  build-terminal:
+    name: Package and smoke-test Windows Terminal
+    needs: [meta]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Package and smoke-test Windows Terminal
         shell: pwsh
+        env:
+          STRATA_VERSION: ${{ needs.meta.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $termOut = Join-Path $env:GITHUB_WORKSPACE "release\terminal"
@@ -150,6 +255,39 @@ jobs:
             throw "Expected terminal archive not found: $termZip"
           }
           python tools/packaging/smoke_terminal.py $termZip
+
+      - name: Upload Windows Terminal archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: terminal-win-x86_64
+          path: release/terminal
+          retention-days: 1
+
+  sign-and-release:
+    name: Sign packages, verify feed & publish Release
+    needs: [meta, build-main-engine, build-q4lite-engine, build-terminal]
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      STRATA_VERSION: ${{ needs.meta.outputs.version }}
+      RELEASE_TAG: ${{ needs.meta.outputs.tag }}
+      FEED_SEQUENCE: ${{ needs.meta.outputs.sequence }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
 
       - name: Sign packages, build feed, and verify end-to-end
         shell: pwsh
@@ -171,17 +309,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path $engOut, $shapeOut, $ctrlOut, $pubOut | Out-Null
 
           # 1. Sign and pack main sm_75 engine
-          $mainPkg = Join-Path $env:GITHUB_WORKSPACE "out-engine-main\$env:STRATA_VERSION-windows-x86_64-cuda-$env:CUDA_VARIANT"
+          $mainPkg = Join-Path $env:GITHUB_WORKSPACE "artifacts\engine-main-sm75\$env:STRATA_VERSION-windows-x86_64-cuda-$env:CUDA_VARIANT"
           python tools/packaging/feed_tool.py sign-package $mainPkg --key $keyPath
           python tools/packaging/feed_tool.py pack-engine $mainPkg --out $engOut --format zip --url-prefix=
 
           # 2. Sign and pack q4_lite shape sm_75 engine
-          $shapePkg = Join-Path $env:GITHUB_WORKSPACE "out-engine-q4lite\$env:STRATA_VERSION-windows-x86_64-cuda-$env:CUDA_VARIANT"
+          $shapePkg = Join-Path $env:GITHUB_WORKSPACE "artifacts\engine-q4lite-sm75\$env:STRATA_VERSION-windows-x86_64-cuda-$env:CUDA_VARIANT"
           python tools/packaging/feed_tool.py sign-package $shapePkg --key $keyPath
           python tools/packaging/feed_tool.py pack-engine $shapePkg --out $shapeOut --format zip --url-prefix=
 
           # 3. Unpack Windows Terminal and pack as Control archive for install-manifest.txt & strata update
-          $termZip = Join-Path $relRoot "terminal\strata-terminal-$env:STRATA_VERSION-windows-x86_64.zip"
+          $termZip = Join-Path $env:GITHUB_WORKSPACE "artifacts\terminal-win-x86_64\strata-terminal-$env:STRATA_VERSION-windows-x86_64.zip"
           $termUnpack = Join-Path $env:RUNNER_TEMP "terminal-unpack"
           if (Test-Path $termUnpack) { Remove-Item -Recurse -Force $termUnpack }
           Expand-Archive -LiteralPath $termZip -DestinationPath $termUnpack -Force
@@ -254,7 +392,4 @@ jobs:
             release/publish/install-manifest.txt
             release/publish/strata-feed.json
             release/publish/strata-feed.json.sig
-            release/publish/strata-control-*.zip
-            release/publish/strata-engine-*.zip
-            release/publish/strata-q4-lite-*.zip
-            release/publish/strata-terminal-*.zip
+            release/publish/*.zip
